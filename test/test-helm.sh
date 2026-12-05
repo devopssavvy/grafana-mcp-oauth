@@ -81,6 +81,28 @@ if grep -qE "OAUTH_CLIENTS_FILE|oauth-clients" <<< "${RENDERED_DEFAULT}"; then
   echo "Default render must not contain OAUTH_CLIENTS_FILE or the oauth-clients ConfigMap"; exit 1;
 fi
 
+# A legacy CIMD_ENFORCEMENT (or an explicit OAUTH_CLIENT_PROTOCOLS) in extraEnv must keep applying after an
+# upgrade, so the chart must not render its own OAUTH_CLIENT_PROTOCOLS, which would take precedence.
+RENDERED_LEGACY=$(helm template test-legacy "${CHART_DIR}" \
+  --set 'oauthProxy.extraEnv[0].name=CIMD_ENFORCEMENT' \
+  --set 'oauthProxy.extraEnv[0].value=permissive')
+grep -qF "name: CIMD_ENFORCEMENT" <<< "${RENDERED_LEGACY}" || { echo "Legacy extraEnv CIMD_ENFORCEMENT not rendered"; exit 1; }
+if grep -qF "name: OAUTH_CLIENT_PROTOCOLS" <<< "${RENDERED_LEGACY}"; then
+  echo "Chart OAUTH_CLIENT_PROTOCOLS must not be rendered when extraEnv sets the legacy CIMD_ENFORCEMENT"; exit 1;
+fi
+
+RENDERED_EXTRA_PROTOCOLS=$(helm template test-extra-protocols "${CHART_DIR}" \
+  --set 'oauthProxy.extraEnv[0].name=OAUTH_CLIENT_PROTOCOLS' \
+  --set 'oauthProxy.extraEnv[0].value=cimd')
+PROTOCOL_ENV_COUNT=$(grep -cF "name: OAUTH_CLIENT_PROTOCOLS" <<< "${RENDERED_EXTRA_PROTOCOLS}" || true)
+[ "${PROTOCOL_ENV_COUNT}" = "1" ] || { echo "Expected exactly one OAUTH_CLIENT_PROTOCOLS entry (from extraEnv), found ${PROTOCOL_ENV_COUNT}"; exit 1; }
+grep -qF 'value: "cimd,dcr"' <<< "${RENDERED_EXTRA_PROTOCOLS}" && { echo "Chart default cimd,dcr must not be rendered when extraEnv sets OAUTH_CLIENT_PROTOCOLS"; exit 1; }
+
+RENDERED_UNRELATED_EXTRA=$(helm template test-unrelated-extra "${CHART_DIR}" \
+  --set 'oauthProxy.extraEnv[0].name=LOG_LEVEL' \
+  --set 'oauthProxy.extraEnv[0].value=debug')
+grep -qF 'value: "cimd,dcr"' <<< "${RENDERED_UNRELATED_EXTRA}" || { echo "Default OAUTH_CLIENT_PROTOCOLS must still render alongside unrelated extraEnv entries"; exit 1; }
+
 if helm template test-bad-protocol "${CHART_DIR}" --set 'oauthProxy.clientProtocols={cimd,bogus}' > /dev/null 2>&1; then
   echo "Schema violation: unknown client protocol 'bogus' was accepted"; exit 1;
 fi

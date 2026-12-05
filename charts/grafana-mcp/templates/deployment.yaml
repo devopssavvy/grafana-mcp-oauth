@@ -128,9 +128,14 @@ spec:
                   key: master-secret
                   {{- end }}
             {{- end }}
-            {{- with .Values.oauthProxy.clientProtocols }}
+            {{- /* An extraEnv entry for CIMD_ENFORCEMENT (legacy) or OAUTH_CLIENT_PROTOCOLS takes precedence over clientProtocols. */}}
+            {{- $extraEnvNames := list }}
+            {{- range .Values.oauthProxy.extraEnv }}
+            {{- $extraEnvNames = append $extraEnvNames .name }}
+            {{- end }}
+            {{- if and .Values.oauthProxy.clientProtocols (not (has "CIMD_ENFORCEMENT" $extraEnvNames)) (not (has "OAUTH_CLIENT_PROTOCOLS" $extraEnvNames)) }}
             - name: OAUTH_CLIENT_PROTOCOLS
-              value: {{ join "," . | quote }}
+              value: {{ join "," .Values.oauthProxy.clientProtocols | quote }}
             {{- end }}
             {{- if .Values.oauthProxy.oauthClients }}
             - name: OAUTH_CLIENTS_FILE

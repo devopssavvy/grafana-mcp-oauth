@@ -157,7 +157,12 @@ httpRoute:
 `oauthProxy.clientProtocols` selects how MCP clients identify themselves and renders `OAUTH_CLIENT_PROTOCOLS`:
 `cimd` (Client ID Metadata Documents), `dcr` (stateless RFC 7591 `POST /mcp/auth/register`) and `unverified`
 (accept unknown or empty client IDs). The default is `[cimd, dcr]`. Setting `[]` omits the variable, so the
-binary default or a legacy `CIMD_ENFORCEMENT` entry in `oauthProxy.extraEnv` applies.
+binary default applies.
+
+**Upgrade note:** the chart does not render its own `OAUTH_CLIENT_PROTOCOLS` when `oauthProxy.extraEnv` already
+contains an entry named `OAUTH_CLIENT_PROTOCOLS` or the legacy `CIMD_ENFORCEMENT`. A release that set
+`CIMD_ENFORCEMENT` through `extraEnv` therefore keeps its behaviour after `helm upgrade` without further changes;
+migrating it to `clientProtocols` is recommended because `CIMD_ENFORCEMENT` is deprecated.
 
 With `dcr` enabled, `/register` resolves requests against a static registry. The loopback client `grafana-mcp-cli`
 is always implicit; list additional clients under `oauthProxy.oauthClients`:
@@ -170,7 +175,8 @@ oauthProxy:
       client_name: Web Agent
       redirect_uris:
         - https://agent.company.com/oauth/callback
-    # No redirect_uris: any loopback redirect is allowed (manually configured clients only)
+    # No redirect_uris: any loopback redirect is allowed (manually configured clients only).
+    # Omit the key for this policy; an explicit empty list makes the gateway refuse to start.
     - client_id: named-cli
 ```
 
@@ -191,7 +197,7 @@ annotation rolls the pods whenever the registry changes, and the gateway refuses
 | `oauthProxy.baseUrl` | Public MCP endpoint URL for OAuth discovery | `""` |
 | `oauthProxy.grafanaPublicUrl` | Public browser login URL for Grafana | `""` |
 | `oauthProxy.masterSecret` | Optional static encryption secret (minimum 16 bytes). Omit for zero-knowledge mode | `""` |
-| `oauthProxy.clientProtocols` | Accepted client protocols (`cimd`, `dcr`, `unverified`), rendered as `OAUTH_CLIENT_PROTOCOLS`. `[]` omits the variable | `["cimd", "dcr"]` |
+| `oauthProxy.clientProtocols` | Accepted client protocols (`cimd`, `dcr`, `unverified`), rendered as `OAUTH_CLIENT_PROTOCOLS`. `[]` omits the variable, and so does an `extraEnv` entry named `OAUTH_CLIENT_PROTOCOLS` or `CIMD_ENFORCEMENT` | `["cimd", "dcr"]` |
 | `oauthProxy.oauthClients` | Static DCR client registry (`client_id`, optional `client_name`, `redirect_uris`), mounted as `OAUTH_CLIENTS_FILE`. `grafana-mcp-cli` is implicit | `[]` |
 | `mcpGrafana.image.repository` | Image repository for stock `mcp-grafana` | `grafana/mcp-grafana` |
 | `mcpGrafana.image.tag` | Image tag for stock `mcp-grafana` | `"2.3.0"` |

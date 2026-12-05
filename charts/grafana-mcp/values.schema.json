@@ -77,7 +77,8 @@
               "client_name": { "type": "string" },
               "redirect_uris": {
                 "type": "array",
-                "items": { "type": "string" }
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
               }
             }
           }

@@ -68,9 +68,9 @@ oauthProxy:
 
   # -- OAuth client identification protocols accepted by the gateway, rendered as OAUTH_CLIENT_PROTOCOLS.
   # Any of `cimd` (Client ID Metadata Documents), `dcr` (stateless RFC 7591 registration backed by
-  # `oauthClients`) and `unverified` (accept unknown or empty client IDs). Set to `[]` to omit the env var,
-  # which lets the binary default or a legacy CIMD_ENFORCEMENT entry in `extraEnv` apply.
-  # An OAUTH_CLIENT_PROTOCOLS entry in `extraEnv` overrides this value.
+  # `oauthClients`) and `unverified` (accept unknown or empty client IDs). Set to `[]` to omit the env var
+  # and use the binary default. The env var is not rendered when `extraEnv` already sets
+  # OAUTH_CLIENT_PROTOCOLS or the legacy CIMD_ENFORCEMENT, so an existing `extraEnv` setting keeps applying.
   clientProtocols:
     - cimd
     - dcr
