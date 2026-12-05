@@ -94,7 +94,7 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 
 	if req.TokenEndpointAuthMethod != "" && req.TokenEndpointAuthMethod != "none" {
 		h.cfg.Logger.Debug("Downgraded requested token_endpoint_auth_method to none for public client",
-			"requested", boundedLogValue(req.TokenEndpointAuthMethod), "client_id", client.ClientID)
+			"requested", BoundedLogValue(req.TokenEndpointAuthMethod), "client_id", client.ClientID)
 	}
 
 	clientName := client.ClientName

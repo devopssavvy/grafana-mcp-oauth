@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/crypto"
 	"grafana-mcp-oauth/pkg/oauth"
 	"grafana-mcp-oauth/pkg/store"
@@ -47,6 +48,12 @@ type Config struct {
 	PeerClient       *http.Client
 	GrafanaClient    *http.Client
 	RotateFunc       RotateFunc // Optional custom rotator for testing
+	// ClientProtocols and ClientRegistry are the client admission policy, fixed for the life of the
+	// process. A session whose client_id the policy no longer admits is ended and gets 401. A zero
+	// ClientProtocols disables the check: configuration validation rejects an empty protocol set,
+	// so only callers that never configure a policy (tests, embedders) leave it unset.
+	ClientProtocols clients.Protocols
+	ClientRegistry  *clients.Registry
 }
 
 // Proxy is a reverse proxy that authenticates incoming MCP requests via Bearer token,
@@ -63,6 +70,8 @@ type Proxy struct {
 	peerClient       *http.Client
 	grafanaClient    *http.Client
 	rotateFunc       RotateFunc
+	clientProtocols  clients.Protocols
+	clientRegistry   *clients.Registry
 	rp               *httputil.ReverseProxy
 	inFlightRotation sync.Map
 	rotationCooldown sync.Map
@@ -190,6 +199,8 @@ func NewProxy(cfg Config, s store.SessionStore) (*Proxy, error) {
 		peerClient:       peerClient,
 		grafanaClient:    grafanaClient,
 		rotateFunc:       rotateFunc,
+		clientProtocols:  cfg.ClientProtocols,
+		clientRegistry:   cfg.ClientRegistry,
 	}
 
 	keepaliveCtx, keepaliveCancel := context.WithCancel(context.Background())
@@ -434,6 +445,14 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		p.logger.Warn("Session validation failed", "error", err, "path", r.URL.Path)
 		p.send401(w, `Bearer error="invalid_token", resource_metadata="`+p.baseURL+`/.well-known/oauth-protected-resource"`, "Unauthorized: Session invalid or expired")
+		return
+	}
+
+	if !p.clientProtocols.IsZero() && !clients.Admissible(p.clientProtocols, p.clientRegistry, session.ClientID) {
+		p.activeSessions.Delete(token)
+		p.rotationCooldown.Delete(token)
+		oauth.EndInadmissibleClientSession(r.Context(), p.store, token, session, p.grafanaURL, p.grafanaClient, p.logger)
+		p.send401(w, `Bearer error="invalid_token", error_description="`+oauth.InadmissibleClientErrorDescription+`", resource_metadata="`+p.baseURL+`/.well-known/oauth-protected-resource"`, "Unauthorized: client is no longer authorized")
 		return
 	}
 

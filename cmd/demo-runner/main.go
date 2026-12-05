@@ -171,7 +171,11 @@ func main() {
 		Logger:          logger,
 	}
 	oauthHandler := oauth.NewHandler(oauthCfg, sessionStore)
-	extAuthServer := extauthz.NewServer(sessionStore, "http://127.0.0.1:8080", logger)
+	extAuthServer := extauthz.NewServer(sessionStore, extauthz.Options{
+		BaseURL:    "http://127.0.0.1:8080",
+		Logger:     logger,
+		GrafanaURL: oauthCfg.GrafanaURL,
+	})
 
 	// Start gRPC ext_authz on :9001
 	grpcListener, err := net.Listen("tcp", "127.0.0.1:9001")

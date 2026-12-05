@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
@@ -13,37 +14,96 @@ import (
 	rpcstatus "google.golang.org/genproto/googleapis/rpc/status"
 	"google.golang.org/grpc/codes"
 
+	"grafana-mcp-oauth/pkg/clients"
+	"grafana-mcp-oauth/pkg/oauth"
 	"grafana-mcp-oauth/pkg/store"
 )
+
+// Options configures an Envoy external authorization server.
+type Options struct {
+	// BaseURL is the public gateway URL advertised in resource_metadata challenges.
+	BaseURL string
+	// Logger defaults to slog.Default().
+	Logger *slog.Logger
+	// ClientProtocols and ClientRegistry are the client admission policy, fixed for the life of the
+	// process. A session whose client_id the policy no longer admits is ended and denied with 401.
+	// A zero ClientProtocols disables the check: configuration validation rejects an empty protocol
+	// set, so only callers that never configure a policy (tests, embedders) leave it unset.
+	ClientProtocols clients.Protocols
+	ClientRegistry  *clients.Registry
+	// GrafanaURL and GrafanaClient are used to log out the dedicated Grafana session of an ended
+	// session upstream. An empty GrafanaURL skips the upstream logout.
+	GrafanaURL    string
+	GrafanaClient *http.Client
+}
 
 // Server implements Envoy external authorization for both gRPC and HTTP protocols.
 type Server struct {
 	authv3.UnimplementedAuthorizationServer
-	store   store.SessionStore
-	baseURL string
-	logger  *slog.Logger
+	store           store.SessionStore
+	baseURL         string
+	logger          *slog.Logger
+	clientProtocols clients.Protocols
+	clientRegistry  *clients.Registry
+	grafanaURL      string
+	grafanaClient   *http.Client
 }
 
 // NewServer creates a new Envoy external authorization server.
-func NewServer(s store.SessionStore, baseURL string, logger *slog.Logger) *Server {
+func NewServer(s store.SessionStore, opts Options) *Server {
+	logger := opts.Logger
 	if logger == nil {
 		logger = slog.Default()
 	}
+	baseURL := opts.BaseURL
 	if baseURL == "" {
 		baseURL = "http://localhost:8080"
 	}
-	return &Server{
-		store:   s,
-		baseURL: strings.TrimRight(baseURL, "/"),
-		logger:  logger,
+	grafanaClient := opts.GrafanaClient
+	if grafanaClient == nil {
+		grafanaClient = &http.Client{Timeout: 5 * time.Second}
 	}
+	return &Server{
+		store:           s,
+		baseURL:         strings.TrimRight(baseURL, "/"),
+		logger:          logger,
+		clientProtocols: opts.ClientProtocols,
+		clientRegistry:  opts.ClientRegistry,
+		grafanaURL:      strings.TrimRight(opts.GrafanaURL, "/"),
+		grafanaClient:   grafanaClient,
+	}
+}
+
+// endIfClientInadmissible ends the session and returns true when the configured client admission
+// policy no longer admits the session's client_id.
+func (s *Server) endIfClientInadmissible(ctx context.Context, token string, session *store.SessionData) bool {
+	if s.clientProtocols.IsZero() || clients.Admissible(s.clientProtocols, s.clientRegistry, session.ClientID) {
+		return false
+	}
+	oauth.EndInadmissibleClientSession(ctx, s.store, token, session, s.grafanaURL, s.grafanaClient, s.logger)
+	return true
+}
+
+// challenge builds the RFC 6750 / RFC 9728 WWW-Authenticate value. An empty errorCode omits the
+// error attribute, and an empty description omits error_description.
+func (s *Server) challenge(errorCode, description string) string {
+	var b strings.Builder
+	b.WriteString("Bearer ")
+	if errorCode != "" {
+		fmt.Fprintf(&b, `error="%s", `, errorCode)
+	}
+	if description != "" {
+		fmt.Fprintf(&b, `error_description="%s", `, description)
+	}
+	fmt.Fprintf(&b, `resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL)
+	return b.String()
 }
 
 // Check handles Envoy gRPC external authorization checks (envoy.service.auth.v3.Authorization/Check).
 func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.CheckResponse, error) {
 	httpReq := req.GetAttributes().GetRequest().GetHttp()
 	if httpReq == nil {
-		return s.buildDeniedResponse("Missing HTTP request attributes", http.StatusBadRequest), nil
+		return s.buildDeniedResponse("Missing HTTP request attributes", http.StatusBadRequest, s.challenge("", "")), nil
 	}
 
 	headers := httpReq.GetHeaders()
@@ -55,7 +115,7 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 			"path", httpReq.GetPath(),
 			"method", httpReq.GetMethod(),
 		)
-		return s.buildDeniedResponse("Unauthorized: Missing or invalid Bearer token", http.StatusUnauthorized), nil
+		return s.buildDeniedResponse("Unauthorized: Missing or invalid Bearer token", http.StatusUnauthorized, s.challenge("", "")), nil
 	}
 
 	// Validate token against encrypted session store
@@ -65,7 +125,12 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 			"error", err,
 			"path", httpReq.GetPath(),
 		)
-		return s.buildDeniedResponse("Unauthorized: Session invalid or expired", http.StatusUnauthorized), nil
+		return s.buildDeniedResponse("Unauthorized: Session invalid or expired", http.StatusUnauthorized, s.challenge("invalid_token", "")), nil
+	}
+
+	if s.endIfClientInadmissible(ctx, token, session) {
+		return s.buildDeniedResponse("Unauthorized: client is no longer authorized", http.StatusUnauthorized,
+			s.challenge("invalid_token", oauth.InadmissibleClientErrorDescription)), nil
 	}
 
 	s.logger.Debug("ext_authz approved: injecting grafana_session",
@@ -115,15 +180,21 @@ func (s *Server) HandleHTTPCheck(w http.ResponseWriter, r *http.Request) {
 	token := extractBearerToken(authHeader)
 
 	if token == "" {
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL))
+		w.Header().Set("WWW-Authenticate", s.challenge("", ""))
 		http.Error(w, "Unauthorized: Missing Bearer token", http.StatusUnauthorized)
 		return
 	}
 
 	session, err := s.store.GetSession(r.Context(), token)
 	if err != nil {
-		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="invalid_token", resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL))
+		w.Header().Set("WWW-Authenticate", s.challenge("invalid_token", ""))
 		http.Error(w, "Unauthorized: Session invalid or expired", http.StatusUnauthorized)
+		return
+	}
+
+	if s.endIfClientInadmissible(r.Context(), token, session) {
+		w.Header().Set("WWW-Authenticate", s.challenge("invalid_token", oauth.InadmissibleClientErrorDescription))
+		http.Error(w, "Unauthorized: client is no longer authorized", http.StatusUnauthorized)
 		return
 	}
 
@@ -135,18 +206,14 @@ func (s *Server) HandleHTTPCheck(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func (s *Server) buildDeniedResponse(message string, httpStatus int) *authv3.CheckResponse {
+// buildDeniedResponse denies the request with httpStatus, message as body and challenge as the
+// WWW-Authenticate value.
+func (s *Server) buildDeniedResponse(message string, httpStatus int, challenge string) *authv3.CheckResponse {
 	statusCode := typev3.StatusCode_Unauthorized
 	if httpStatus == http.StatusBadRequest {
 		statusCode = typev3.StatusCode_BadRequest
 	} else if httpStatus == http.StatusForbidden {
 		statusCode = typev3.StatusCode_Forbidden
-	}
-
-	// RFC 9728 MCP OAuth protected resource challenge
-	challenge := fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL)
-	if httpStatus == http.StatusUnauthorized && strings.Contains(message, "invalid or expired") {
-		challenge = fmt.Sprintf(`Bearer error="invalid_token", resource_metadata="%s/.well-known/oauth-protected-resource"`, s.baseURL)
 	}
 
 	return &authv3.CheckResponse{

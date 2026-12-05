@@ -25,7 +25,7 @@ func setupExtAuthzTest(t *testing.T) (*extauthz.Server, *store.RedisSessionStore
 	st, err := store.NewRedisSessionStore(rdb, []byte("ext-authz-test-secret-salt-32-bytes"))
 	require.NoError(t, err)
 
-	srv := extauthz.NewServer(st, "http://localhost:8080", nil)
+	srv := extauthz.NewServer(st, extauthz.Options{BaseURL: "http://localhost:8080"})
 	return srv, st
 }
 

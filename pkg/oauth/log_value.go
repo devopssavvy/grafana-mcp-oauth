@@ -8,10 +8,10 @@ const maxLoggedValueBytes = 256
 
 const truncatedLogMarker = "...(truncated)"
 
-// boundedLogValue returns s unchanged when it fits in maxLoggedValueBytes. Otherwise it keeps the
+// BoundedLogValue returns s unchanged when it fits in maxLoggedValueBytes. Otherwise it keeps the
 // longest prefix of at most maxLoggedValueBytes bytes that ends on a UTF-8 rune boundary and appends
 // truncatedLogMarker.
-func boundedLogValue(s string) string {
+func BoundedLogValue(s string) string {
 	if len(s) <= maxLoggedValueBytes {
 		return s
 	}
