@@ -3,12 +3,15 @@ package config
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"grafana-mcp-oauth/pkg/clients"
 )
 
 // AppConfig contains runtime settings loaded from environment variables.
@@ -20,7 +23,7 @@ type AppConfig struct {
 	GRPCHost                   string
 	GRPCPort                   string
 	CookieSecure               bool
-	CookiePath                 string        // Path for Grafana session and redirect cookies (default "/")
+	CookiePath                 string // Path for Grafana session and redirect cookies (default "/")
 	TargetMCPURL               string
 	GrafanaURL                 string
 	GrafanaPublicURL           string
@@ -41,14 +44,16 @@ type AppConfig struct {
 	AuthCodeTTL                time.Duration
 	RateLimitLoginRPM          int
 	RateLimitTokenRPM          int
-	TrustedProxies             []*net.IPNet  // Parsed CIDRs/IPs allowed to supply X-Forwarded-For headers
-	TrustedProxiesRaw          string        // Raw comma-separated string from TRUSTED_PROXIES
-	CIMDEnforcement            string        // "required" (default), "permissive", "disabled"
-	CIMDAllowInsecureHTTP      bool          // Allow http:// and loopback IPs for testing/dev (default false)
-	CIMDCacheTTL               time.Duration // Cache TTL for fetched CIMD metadata (default 1 hour)
-	InstanceURL                string        // Reachable URL for this proxy instance used for cross-replica peer forwarding (e.g. "http://mcp-proxy-1:8080")
-	GrafanaRotationInterval    time.Duration // Sliding keep-alive rotation interval for Grafana session cookie (default 5m)
-	ForceDedicatedSession      bool          // Enforce creating a separate, dedicated Grafana session for MCP and restoring web cookie (default true)
+	TrustedProxies             []*net.IPNet      // Parsed CIDRs/IPs allowed to supply X-Forwarded-For headers
+	TrustedProxiesRaw          string            // Raw comma-separated string from TRUSTED_PROXIES
+	CIMDEnforcement            string            // Deprecated legacy input: "required" (default), "permissive", "disabled". Use ClientProtocols.
+	ClientProtocols            clients.Protocols // Effective client protocols from OAUTH_CLIENT_PROTOCOLS (or the legacy CIMD_ENFORCEMENT mapping)
+	OAuthClientsFile           string            // Path to the static client registry YAML (OAUTH_CLIENTS_FILE), used only when dcr is enabled
+	CIMDAllowInsecureHTTP      bool              // Allow http:// and loopback IPs for testing/dev (default false)
+	CIMDCacheTTL               time.Duration     // Cache TTL for fetched CIMD metadata (default 1 hour)
+	InstanceURL                string            // Reachable URL for this proxy instance used for cross-replica peer forwarding (e.g. "http://mcp-proxy-1:8080")
+	GrafanaRotationInterval    time.Duration     // Sliding keep-alive rotation interval for Grafana session cookie (default 5m)
+	ForceDedicatedSession      bool              // Enforce creating a separate, dedicated Grafana session for MCP and restoring web cookie (default true)
 	LogLevel                   slog.Level
 }
 
@@ -218,6 +223,16 @@ func LoadFromEnv() *AppConfig {
 		cimdEnforcement = "required"
 	}
 
+	clientProtocols, protocolsWarning, err := ResolveClientProtocols(os.Getenv("OAUTH_CLIENT_PROTOCOLS"), os.Getenv("CIMD_ENFORCEMENT"))
+	if err != nil {
+		slog.Error("Invalid OAUTH_CLIENT_PROTOCOLS", "error", err)
+		os.Exit(1)
+	}
+	if protocolsWarning != "" {
+		slog.Warn(protocolsWarning)
+	}
+	oauthClientsFile := strings.TrimSpace(os.Getenv("OAUTH_CLIENTS_FILE"))
+
 	cimdAllowInsecureHTTP := false
 	if v := os.Getenv("CIMD_ALLOW_INSECURE_HTTP"); v != "" {
 		if b, err := strconv.ParseBool(v); err == nil {
@@ -295,6 +310,8 @@ func LoadFromEnv() *AppConfig {
 		TrustedProxies:             trustedProxies,
 		TrustedProxiesRaw:          trustedProxiesRaw,
 		CIMDEnforcement:            cimdEnforcement,
+		ClientProtocols:            clientProtocols,
+		OAuthClientsFile:           oauthClientsFile,
 		CIMDAllowInsecureHTTP:      cimdAllowInsecureHTTP,
 		CIMDCacheTTL:               cimdCacheTTL,
 		InstanceURL:                instanceURL,
@@ -302,6 +319,31 @@ func LoadFromEnv() *AppConfig {
 		ForceDedicatedSession:      forceDedicatedSession,
 		LogLevel:                   logLevel,
 	}
+}
+
+// ResolveClientProtocols computes the effective client protocols from the raw OAUTH_CLIENT_PROTOCOLS
+// and legacy CIMD_ENFORCEMENT values. The new variable wins when set; otherwise the legacy value is
+// mapped, and with neither set the default "cimd,dcr" applies. The second return value is a
+// deprecation warning, empty when the legacy variable is not set.
+func ResolveClientProtocols(protocolsRaw, cimdEnforcementRaw string) (clients.Protocols, string, error) {
+	legacy := strings.TrimSpace(cimdEnforcementRaw)
+	if protocolsRaw != "" {
+		p, err := clients.ParseProtocols(protocolsRaw)
+		if err != nil {
+			return clients.Protocols{}, "", fmt.Errorf("OAUTH_CLIENT_PROTOCOLS: %w", err)
+		}
+		warning := ""
+		if legacy != "" {
+			warning = "CIMD_ENFORCEMENT is deprecated and ignored because OAUTH_CLIENT_PROTOCOLS is set"
+		}
+		return p, warning, nil
+	}
+	if legacy != "" {
+		p := clients.ProtocolsFromCIMDEnforcement(legacy)
+		return p, fmt.Sprintf("CIMD_ENFORCEMENT is deprecated; set OAUTH_CLIENT_PROTOCOLS=%s instead", p.String()), nil
+	}
+	p, err := clients.ParseProtocols(clients.DefaultProtocols)
+	return p, "", err
 }
 
 // MasterSecretFingerprint returns a cryptographic SHA-256 fingerprint for safe logging without leaking plaintext characters.

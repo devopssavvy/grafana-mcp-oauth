@@ -8,6 +8,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/config"
 )
 
@@ -20,6 +22,9 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 	os.Unsetenv("GRPC_PORT")
 	os.Unsetenv("FORCE_DEDICATED_SESSION")
 	os.Unsetenv("COOKIE_PATH")
+	os.Unsetenv("OAUTH_CLIENT_PROTOCOLS")
+	os.Unsetenv("OAUTH_CLIENTS_FILE")
+	os.Unsetenv("CIMD_ENFORCEMENT")
 
 	cfg := config.LoadFromEnv()
 	assert.Equal(t, "proxy", cfg.Mode)
@@ -39,6 +44,8 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 	assert.False(t, cfg.RedisTLSInsecureSkipVerify)
 	assert.Empty(t, cfg.RedisTLSServerName)
 	assert.Equal(t, "required", cfg.CIMDEnforcement)
+	assert.Equal(t, clients.Protocols{CIMD: true, DCR: true}, cfg.ClientProtocols)
+	assert.Empty(t, cfg.OAuthClientsFile)
 	assert.False(t, cfg.CIMDAllowInsecureHTTP)
 	assert.Equal(t, 1*time.Hour, cfg.CIMDCacheTTL)
 	assert.Equal(t, 5*time.Minute, cfg.GrafanaRotationInterval)
@@ -184,6 +191,61 @@ func TestLoadFromEnv_CIMD(t *testing.T) {
 	})
 }
 
+func TestResolveClientProtocols(t *testing.T) {
+	tests := []struct {
+		name        string
+		protocols   string
+		legacy      string
+		want        clients.Protocols
+		wantWarning string
+		wantErr     bool
+	}{
+		{name: "none set uses default", want: clients.Protocols{CIMD: true, DCR: true}},
+		{name: "new variable only", protocols: "dcr,unverified", want: clients.Protocols{DCR: true, Unverified: true}},
+		{name: "legacy required", legacy: "required", want: clients.Protocols{CIMD: true}, wantWarning: "OAUTH_CLIENT_PROTOCOLS=cimd"},
+		{name: "legacy permissive", legacy: "permissive", want: clients.Protocols{CIMD: true, Unverified: true}, wantWarning: "OAUTH_CLIENT_PROTOCOLS=cimd,unverified"},
+		{name: "legacy disabled", legacy: "disabled", want: clients.Protocols{Unverified: true}, wantWarning: "OAUTH_CLIENT_PROTOCOLS=unverified"},
+		{name: "legacy unknown maps to cimd", legacy: "bogus", want: clients.Protocols{CIMD: true}, wantWarning: "deprecated"},
+		{name: "both set: new wins with warning", protocols: "dcr", legacy: "disabled", want: clients.Protocols{DCR: true}, wantWarning: "ignored"},
+		{name: "invalid new value", protocols: "cimd,bogus", wantErr: true},
+		{name: "empty list", protocols: " , ", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, warning, err := config.ResolveClientProtocols(tc.protocols, tc.legacy)
+			if tc.wantErr {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "OAUTH_CLIENT_PROTOCOLS")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+			if tc.wantWarning == "" {
+				assert.Empty(t, warning)
+			} else {
+				assert.Contains(t, warning, tc.wantWarning)
+			}
+		})
+	}
+}
+
+func TestLoadFromEnv_ClientProtocols(t *testing.T) {
+	t.Run("legacy CIMD_ENFORCEMENT maps when new variable unset", func(t *testing.T) {
+		os.Unsetenv("OAUTH_CLIENT_PROTOCOLS")
+		t.Setenv("CIMD_ENFORCEMENT", "permissive")
+		cfg := config.LoadFromEnv()
+		assert.Equal(t, clients.Protocols{CIMD: true, Unverified: true}, cfg.ClientProtocols)
+	})
+
+	t.Run("new variable and clients file", func(t *testing.T) {
+		t.Setenv("OAUTH_CLIENT_PROTOCOLS", "DCR")
+		t.Setenv("OAUTH_CLIENTS_FILE", "  /etc/grafana-mcp-oauth/clients.yaml ")
+		cfg := config.LoadFromEnv()
+		assert.Equal(t, clients.Protocols{DCR: true}, cfg.ClientProtocols)
+		assert.Equal(t, "/etc/grafana-mcp-oauth/clients.yaml", cfg.OAuthClientsFile)
+	})
+}
+
 func TestParseTrustedProxies(t *testing.T) {
 	t.Run("empty string returns nil", func(t *testing.T) {
 		assert.Nil(t, config.ParseTrustedProxies(""))
@@ -282,5 +344,3 @@ func TestIsValidCookiePath(t *testing.T) {
 	assert.False(t, config.IsValidCookiePath("/grafana\r\n"))
 	assert.False(t, config.IsValidCookiePath("/grafana?query=1"))
 }
-
-

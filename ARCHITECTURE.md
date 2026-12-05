@@ -233,26 +233,41 @@ The system establishes multi-layered session security to ensure end-to-end prote
 
 ---
 
-## 5. Client ID Metadata Document (CIMD) & Zero-Trust Client Verification
+## 5. Client Identification: CIMD, Static Client Registry and Stateless DCR
 
-Per `draft-ietf-oauth-client-id-metadata-document`, Model Context Protocol (MCP) clients can dynamically authenticate to authorization servers without requiring manual pre-registration or stateful Dynamic Client Registration (RFC 7591) endpoints.
+MCP clients identify themselves through one of three protocols, selected with `OAUTH_CLIENT_PROTOCOLS` (default `cimd,dcr`; parsed in [`pkg/clients/protocols.go`](pkg/clients/protocols.go), resolved with the legacy `CIMD_ENFORCEMENT` mapping in [`pkg/config/config.go`](pkg/config/config.go)):
 
-### 5.1. Enforcement Lifecycle & Validation Flow
+- **`cimd`**: the `client_id` is a URL whose Client ID Metadata Document (`draft-ietf-oauth-client-id-metadata-document`) is fetched and verified, so the client needs no pre-registration.
+- **`dcr`**: the `client_id` comes from an operator-managed static registry (`OAUTH_CLIENTS_FILE`). RFC 7591 Dynamic Client Registration (`POST /mcp/auth/register`) is a stateless facade over that registry: it hands out an existing public `client_id` and never stores a registration.
+- **`unverified`**: any other `client_id`, including an empty one, is accepted without verification, limited to loopback redirects.
+
+"Client verification required" means `unverified` is not enabled. The resolution logic lives in [`pkg/oauth/client_policy.go`](pkg/oauth/client_policy.go) and is applied at login, token and refresh. Revocation never checks admissibility. For a token bound to a `client_id`, it requires that `client_id` and compares it in constant time; a token bound to an empty `client_id` (issued while `unverified` was enabled) is revoked by presenting the token alone. Tokens of a client that was removed from the registry, or whose protocol was disabled, can therefore still be revoked. Removing a client or protocol does not end access tokens already issued: they keep working, with sliding expiry while in use, until they expire or are revoked.
+
+### 5.1. Client Resolution & Redirect Validation Flow
 
 ```mermaid
 flowchart TD
-    Req["Client sends /mcp/auth/login?<br/>client_id=https://.../client.json&<br/>redirect_uri=http://127.0.0.1:54321/cb"]
-    
-    CheckMode{"CIMD Enforcement Mode"}
-    CheckMode -->|"disabled"| Skip["Bypass CIMD Checks"]
-    CheckMode -->|"permissive"| CheckURL{"Is client_id a URL?"}
-    CheckMode -->|"required (default)"| CheckMissing{"client_id present & valid URL?"}
+    Req["Client sends /mcp/auth/login?<br/>client_id=...&<br/>redirect_uri=..."]
 
-    CheckMissing -->|"No"| Reject400["HTTP 400 Bad Request (invalid_client)"]
-    CheckMissing -->|"Yes"| CacheCheck{"In Cache?<br/>(L1 Memory / L2 Redis)"}
+    Req --> Empty{"client_id empty?"}
+    Empty -->|"Yes"| EmptyUnverified{"unverified enabled?"}
+    EmptyUnverified -->|"No"| Reject400["HTTP 400 Bad Request (invalid_client)"]
+    EmptyUnverified -->|"Yes"| LoopbackGate{"redirect_uri is loopback?<br/>(no fragment)"}
 
-    CheckURL -->|"No"| Skip
-    CheckURL -->|"Yes"| CacheCheck
+    Empty -->|"No"| IsCIMD{"URL-shaped client_id<br/>and cimd enabled?"}
+    IsCIMD -->|"Yes"| CIMDLoopback{"redirect_uri is loopback?<br/>(no fragment)"}
+    IsCIMD -->|"No"| IsRegistry{"client_id in static registry<br/>and dcr enabled?"}
+    IsRegistry -->|"Yes"| RegistryRedirect{"redirect_uri allowed for this entry?<br/>(own redirect_uris, or loopback policy)"}
+    IsRegistry -->|"No"| Unverified{"unverified enabled?"}
+    Unverified -->|"No"| Reject400
+    Unverified -->|"Yes"| LoopbackGate
+
+    LoopbackGate -->|"No"| RejectRedirect["HTTP 400 Bad Request (Invalid redirect_uri)"]
+    LoopbackGate -->|"Yes"| Proceed
+    RegistryRedirect -->|"No"| RejectRedirect
+    RegistryRedirect -->|"Yes"| Proceed
+    CIMDLoopback -->|"No"| RejectRedirect
+    CIMDLoopback -->|"Yes"| CacheCheck{"In Cache?<br/>(L1 Memory / L2 Redis)"}
 
     CacheCheck -->|"Hit"| CheckDoc["Validate Document & redirect_uris"]
     CacheCheck -->|"Miss"| SafeDial["DNS Resolution & SSRF Filtering"]
@@ -266,11 +281,12 @@ flowchart TD
 
     CheckDoc --> MatchURI{"redirect_uri authorized in doc.redirect_uris?<br/>(RFC 8252 Dynamic Loopback Port Matching)"}
     MatchURI -->|"No"| RejectURI["HTTP 400 Bad Request (invalid_client)"]
-    MatchURI -->|"Yes"| Proceed["Proceed to Grafana SSO Login (HTTP 302)"]
-    Skip --> Proceed
+    MatchURI -->|"Yes"| Proceed["Proceed to Grafana SSO Login (HTTP 302)<br/>Callback re-checks the original redirect_uri"]
 ```
 
-### 5.2. Defense-in-Depth Architecture
+The token and refresh endpoints run the same resolution (without the redirect and CIMD fetch steps) before any authorization code or refresh token is consumed, so a rejected `client_id` never burns a single-use credential. On the callback, the original `redirect_uri` is re-checked against the current policy before an authorization code is stored; a rejection stores no code and still restores the user's original browser session, which matters while replicas disagree during a registry rollout. When the original session was restored, the dedicated Grafana session minted for the rejected login is logged out upstream (best effort); the original session is never logged out.
+
+### 5.2. CIMD Defense-in-Depth
 1. **SSRF Prevention & DNS Pinning**: Outbound fetches resolve hostnames via `net.Resolver` and inspect all returned IP addresses against a comprehensive CIDR blacklist:
    - IPv4: Loopback (`127.0.0.0/8`), Private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), Link-local / Cloud metadata service (`169.254.0.0/16`, targeting `169.254.169.254`), Shared address space (`100.64.0.0/10`), Multicast, and Reserved networks.
    - IPv6: Loopback (`::1/128`), ULA (`fc00::/7`), Link-local (`fe80::/10`), Multicast (`ff00::/8`).
@@ -281,6 +297,25 @@ flowchart TD
    - **L1 (In-Memory `MemoryCache`)**: Sub-microsecond local hits (< 1µs) with bounded capacity (10,000 entries) and automatic expiration pruning.
    - **L2 (Distributed `RedisCache`)**: Stored under `mcp:cimd:<sha256(clientID)>` with native Redis TTL, shared across horizontally scaled pods (HPA) and persistent across pod restarts.
    - **Graceful Fallback**: Automatically falls back to local in-memory caching if Redis is unconfigured or temporarily unavailable.
+
+### 5.3. Static Registry and Stateless DCR
+
+**Registry schema.** `OAUTH_CLIENTS_FILE` points to a single YAML document of the form `clients: [{client_id, client_name?, redirect_uris?}]`, loaded once at startup by [`pkg/clients/registry.go`](pkg/clients/registry.go) and only when `dcr` is enabled. Unknown keys, empty, duplicate, whitespace-containing or URL-shaped `client_id` values, an explicitly empty or null `redirect_uris` list, and redirect URIs that are not absolute `http`/`https` URIs without userinfo and without a fragment (plain `http` only for loopback hosts) are rejected, and server initialization fails. Entries that omit `redirect_uris` use the loopback policy (any loopback host, port and path). The implicit `grafana-mcp-cli` client uses the loopback policy and is always present while `dcr` is enabled; an entry with the same `client_id` replaces it.
+
+**Registration matching** (`POST /mcp/auth/register`, [`pkg/oauth/register.go`](pkg/oauth/register.go)):
+1. If every requested redirect URI is loopback, only `grafana-mcp-cli` is considered.
+2. Otherwise, the first file entry with explicit `redirect_uris` that allows every requested URI wins.
+3. Entries using the loopback policy (other than `grafana-mcp-cli`) are never returned; clients reach them only through a manually configured `client_id`.
+
+The response always carries `token_endpoint_auth_method: "none"` and never a secret. Nothing is persisted: the only Redis write is the shared `mcp:ratelimit:login` counter. Because the registry is immutable configuration, every replica returns the same answer for the same request, and no cross-replica state or cleanup is needed.
+
+**Redirect policy.** Registry clients may use only their own `redirect_uris` at login and on the callback re-check. Matching is exact, except that a registered loopback URI also matches a request that differs only in its port (RFC 8252 Section 7.3): scheme and host compare case-insensitively, the path and query string must be identical, and userinfo is rejected. This matcher lives in `clients.Client.AllowsRedirectURI` and is separate from the CIMD loopback matching in `pkg/cimd`; CIMD and unverified clients keep the global loopback-only gate. A non-loopback `https` redirect is therefore possible only when an operator declares it in the registry.
+
+**Rejected alternatives:**
+- *Stateful DCR in Redis*: depends on a durable store; a Redis eviction or flush turns registered clients into `invalid_client`, and many MCP clients do not re-register automatically.
+- *Signed self-contained client IDs*: depends on `MCP_MASTER_SECRET`; key rotation invalidates every registration, and binding redirects into the ID adds nothing beyond the login redirect policy.
+
+**Threat model.** A `client_id` is public and grants nothing by itself: every client is public, PKCE `S256` is mandatory, refresh tokens are single-use and bound to the issuing `client_id` when one was presented, and the only redirect targets beyond loopback come from operator configuration. Client secrets, DPoP and `private_key_jwt` are out of scope (tracked in issues #45, #46 and #47), as are RFC 7592 client management, wildcard redirects and software statements.
 
 ---
 
@@ -323,8 +358,12 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
 │   │   ├── two_tier_cache.go       # Hybrid Two-Tier cache (L1 Memory + L2 Redis) coordinator
 │   │   ├── ssrf.go                 # SSRF safe dialer, DNS pinning, private/cloud IP blacklist
 │   │   └── cimd_test.go            # Comprehensive unit tests for CIMD validation, SSRF, & Redis cache
+│   ├── clients
+│   │   ├── protocols.go            # OAUTH_CLIENT_PROTOCOLS parsing and legacy CIMD_ENFORCEMENT mapping
+│   │   ├── registry.go             # Static client registry (OAUTH_CLIENTS_FILE), redirect and /register matching
+│   │   └── *_test.go               # Protocol, registry validation, and matching unit tests
 │   ├── config
-│   │   ├── config.go               # Configuration loader supporting MODE, port, and CIMD settings
+│   │   ├── config.go               # Configuration loader supporting MODE, port, client protocol, and CIMD settings
 │   │   └── config_test.go          # Config unit tests
 │   ├── server
 │   │   ├── server.go               # Unified Server managing HTTP Mux, gRPC, and Proxy
@@ -339,7 +378,9 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
 │   │   └── server_test.go          # Unit tests for gRPC Check and header mutation
 │   ├── oauth
 │   │   ├── handler.go              # OAuth SSO login, callback, session harvesting, token refresh
-│   │   └── handler_test.go         # Unit tests for OAuth flow and auto-refresh
+│   │   ├── client_policy.go        # client_id resolution per protocol and per-client redirect policy
+│   │   ├── register.go             # Stateless RFC 7591 /mcp/auth/register endpoint
+│   │   └── *_test.go               # Unit tests for OAuth flow, client policy, registration, and auto-refresh
 │   ├── proxy
 │   │   ├── proxy.go                # Authenticated HTTP reverse proxy to stock mcp-grafana
 │   │   └── proxy_test.go           # Reverse proxy tests

@@ -111,17 +111,64 @@ It operates in 3 distinct modes, configurable via CLI flag `--mode` or environme
 Key capabilities:
 1. **MCP Dynamic OAuth Discovery (RFC 9728 & RFC 8414)**:
    - `GET /.well-known/oauth-protected-resource`: Provides protected resource metadata per RFC 9728 so MCP clients automatically discover the Authorization Server.
-   - `GET /.well-known/oauth-authorization-server`: Provides `authorization_endpoint`, `token_endpoint`, and supports PKCE `S256`.
+   - `GET /.well-known/oauth-authorization-server`: Provides `authorization_endpoint`, `token_endpoint`, and supports PKCE `S256`. Advertises only the public-client auth method `none`, plus `registration_endpoint` and `client_id_metadata_document_supported` depending on the enabled client protocols (see item 3).
 2. **OAuth 2.1 PKCE Authorization Code Flow**:
-   - `GET /mcp/auth/login`: Triggers browser authentication via Grafana Generic OAuth (`/login/generic_oauth?redirect=/mcp/auth/callback`). Enforces PKCE `S256` per RFC 9700. Prevents Open Redirect by strictly validating `redirect_uri` to loopback local interfaces only (`http://localhost`, `http://127.0.0.1`, `http://[::1]`) and prohibiting URI fragments. Sets browser cookie `mcp_auth_state` (SameSite=Lax, HttpOnly) to completely eliminate OAuth Login CSRF.
-   - `GET /mcp/auth/callback`: Validates the `mcp_auth_state` cookie, captures the `grafana_session` cookie from Grafana's response, verifies identity via `/api/user` (strictly rejecting forged sessions), issues a single-use authorization code `mcp_code_...` encrypted and stored in Redis with a 5-minute TTL, then redirects back to the client loopback.
+   - `GET /mcp/auth/login`: Triggers browser authentication via Grafana Generic OAuth (`/login/generic_oauth?redirect=/mcp/auth/callback`). Enforces PKCE `S256` per RFC 9700. Prevents Open Redirect by validating `redirect_uri` against the client's redirect policy: loopback interfaces only (`http://localhost`, `http://127.0.0.1`, `http://[::1]`) by default, and `https` only for redirect URIs declared on a static registry entry. URI fragments are always rejected. Sets browser cookie `mcp_auth_state` (SameSite=Lax, HttpOnly) to completely eliminate OAuth Login CSRF.
+   - `GET /mcp/auth/callback`: Validates the `mcp_auth_state` cookie, captures the `grafana_session` cookie from Grafana's response, verifies identity via `/api/user` (strictly rejecting forged sessions), issues a single-use authorization code `mcp_code_...` encrypted and stored in Redis with a 5-minute TTL, re-checks the original `redirect_uri` against the client's redirect policy, then redirects back to the client.
    - `POST /mcp/auth/token`: Validates authorization code and `code_verifier` using constant-time comparison (`subtle.ConstantTimeCompare`), strictly verifies exact `redirect_uri` match per RFC 6749 Section 4.1.3, verifies `client_id` match when provided, and issues JSON `mcp_access_token` and `mcp_refresh_token` pairs with a `Cache-Control: no-store` header. Supports `grant_type=refresh_token` flow with atomic token rotation and proactive Grafana session liveness checks.
-3. **Client ID Metadata Document (CIMD) Enforcement (`draft-ietf-oauth-client-id-metadata-document`)**:
-   - **Enforcement by Default**: Enforces that clients must identify themselves using a CIMD HTTPS URL as their `client_id` (`CIMD_ENFORCEMENT=required`). Requests without a valid CIMD client ID or attempting unauthorized `redirect_uri` values are rejected immediately with HTTP 400 (`invalid_client`).
+   - `POST /mcp/auth/register`: Stateless RFC 7591 Dynamic Client Registration, served only when `dcr` is enabled (see item 3).
+3. **Client identification: CIMD, Dynamic Client Registration and static registry**:
+
+   **Protocol selection.** `OAUTH_CLIENT_PROTOCOLS` is a comma-separated, case-insensitive list of the protocols below. The default is `cimd,dcr`. An unknown token, or a value that enables nothing (for example `,`), stops startup with exit code 1.
+
+   | Protocol | Accepted `client_id` | Allowed `redirect_uri` |
+   | :--- | :--- | :--- |
+   | `cimd` | An `https://` or `http://` URL, verified by fetching its Client ID Metadata Document (`draft-ietf-oauth-client-id-metadata-document`) | Loopback only, and authorized by the document's `redirect_uris` |
+   | `dcr` | A `client_id` from the static registry, including the implicit `grafana-mcp-cli`. Also enables `POST /mcp/auth/register` | The entry's own `redirect_uris`, or any loopback URI when the entry declares none |
+   | `unverified` | Any other `client_id`, including an empty one, without verification | Loopback only |
+
+   The gateway resolves a `client_id` at login, token and refresh in this order: an empty id is accepted only with `unverified`; a URL-shaped id goes to CIMD when `cimd` is enabled; an id found in the registry goes to the registry when `dcr` is enabled; any other id is accepted only with `unverified`. Everything else gets HTTP 400 `invalid_client`. On the token and refresh endpoints this check runs before an authorization code or refresh token is consumed. Revocation (`/mcp/auth/revoke`) does not require the `client_id` to still be admissible: it requires a `client_id` when `unverified` is disabled or the token is bound to a client, and that `client_id` must match the one bound to the token (constant-time comparison, otherwise HTTP 400 `invalid_grant`).
+
+   **Legacy `CIMD_ENFORCEMENT` (deprecated).** The variable and the `-cimd-enforcement` flag apply only when `OAUTH_CLIENT_PROTOCOLS` is unset or empty: `required` maps to `cimd`, `permissive` to `cimd,unverified`, `disabled` to `unverified`, and any other value to `cimd`. Using it always logs a deprecation warning that names the equivalent `OAUTH_CLIENT_PROTOCOLS` value. When both are set, `OAUTH_CLIENT_PROTOCOLS` wins and the legacy value is ignored with a warning.
+
+   **Static client registry (`OAUTH_CLIENTS_FILE`).** A YAML file listing public clients, loaded once at startup and only when `dcr` is enabled (when `dcr` is disabled, a configured file is ignored with a warning):
+
+   ```yaml
+   clients:
+     # https web client: may only use its own registered redirect URIs
+     - client_id: web-agent
+       client_name: Web Agent
+       redirect_uris:
+         - https://agent.company.com/oauth/callback
+     # No redirect_uris: loopback policy (any loopback host, port and path)
+     - client_id: named-cli
+       client_name: Named CLI
+   ```
+
+   - Each entry has `client_id` (required), `client_name` and `redirect_uris` (optional). Unknown keys, a second YAML document, an empty, duplicate or whitespace-containing `client_id`, or a `client_id` starting with `http://` or `https://` (reserved for CIMD) are rejected. Omit `redirect_uris` to use the loopback policy; an explicitly empty (`redirect_uris: []`) or null list is rejected.
+   - Each `redirect_uris` entry must be an absolute `http` or `https` URI with a host, without userinfo and without a fragment; plain `http` is allowed only for loopback hosts. A requested redirect URI must match a registered entry exactly. For a registered loopback entry only the port may differ (RFC 8252 Section 7.3): scheme and host compare case-insensitively, while the path (no trailing-slash normalization) and the query string must be identical, and a request with userinfo is rejected.
+   - An invalid or unreadable file makes startup fail with exit code 1.
+   - `grafana-mcp-cli` is always present while `dcr` is enabled, even without a file, and uses the loopback policy. An entry with `client_id: grafana-mcp-cli` replaces it.
+
+   **Stateless registration (`POST /mcp/auth/register`).** The endpoint maps an RFC 7591 request onto an existing registry entry; it never creates a client and persists nothing. It accepts an `application/json` body of at most 16 KiB and shares the per-IP rate limiter of `/mcp/auth/login` (HTTP 429 `rate_limit_exceeded` when exceeded).
+   - If every requested `redirect_uris` value is loopback, the response is `grafana-mcp-cli` (implicit or overridden), provided it allows all of them. No other entry is considered.
+   - Otherwise the first entry in file order with explicit `redirect_uris` that allows every requested URI wins. Entries using the loopback policy (other than `grafana-mcp-cli`) are never returned by `/register`; clients use them through a manually configured `client_id`.
+   - A match returns HTTP 201 with `client_id`, `client_name` (the entry's name, or the requested name when the entry has none), the requested `redirect_uris`, `token_endpoint_auth_method: "none"`, `grant_types: ["authorization_code", "refresh_token"]`, `response_types: ["code"]` and `client_id_issued_at`. A requested confidential method such as `client_secret_post` is downgraded to `none`, and no secret is ever issued.
+   - Errors are HTTP 400 with `invalid_redirect_uri` (malformed URI, or no entry matches) or `invalid_client_metadata` (wrong content type, invalid JSON, missing `redirect_uris`, body too large). Non-POST methods get 405.
+   - Every successful registration logs `Resolved dynamic client registration` at Info level.
+
+   **RFC 8414 discovery.** `/.well-known/oauth-authorization-server` advertises `registration_endpoint` (`{BASE_URL}/mcp/auth/register`) only when `dcr` is enabled and `"client_id_metadata_document_supported": true` only when `cimd` is enabled. `token_endpoint_auth_methods_supported` and `revocation_endpoint_auth_methods_supported` are `["none"]`.
+
+   **Operational notes.**
+   - Registry changes take effect only after a restart. The Helm chart rolls the pods automatically through a checksum annotation.
+   - Removing a client from the registry, or removing a protocol, makes new logins, code exchanges and refreshes for that client fail with `invalid_client`. Access tokens already issued keep working until they expire or are revoked, and their expiry slides while they are in use. The gateway has no administrative revocation endpoint, and stored tokens are hashed, so operators cannot revoke a client's tokens without holding them. For an immediate cut-off, revoke the affected users' sessions in Grafana: MCP requests then fail upstream, and the gateway prunes those sessions from its store at the next keepalive. Deleting the gateway's `mcp:session:*` and `mcp:refresh:*` Redis keys signs out every MCP client at once. Changing only a client's `redirect_uris` does not affect tokens already issued, so its existing refresh tokens keep working until they expire. Client-initiated revocation through RFC 7009 keeps working: a token bound to a `client_id` is revoked with that `client_id`, and a token issued without one (while `unverified` was enabled) is revoked by presenting the token alone.
+   - If a login callback reaches a replica whose registry or protocol set no longer allows the original `redirect_uri`, the callback returns HTTP 400 without storing an authorization code and still restores the user's original Grafana browser session.
+   - During a rolling upgrade, replicas on the old and new versions briefly answer discovery and `client_id` checks differently.
+
+   **CIMD verification details** (`cimd` protocol):
    - **SSRF Defense-in-Depth**: Outbound document fetching employs a dedicated secure HTTP transport with custom DNS resolution pinning. It actively blocks all private/internal networks (RFC 1918), loopback, link-local / cloud provider instance metadata endpoints (`169.254.169.254`), multicast, and reserved CIDRs to eliminate Server-Side Request Forgery risks.
    - **RFC 8252 Dynamic Loopback Port Matching**: Native MCP clients (Cursor, Claude Desktop, Antigravity) binding to ephemeral ports on loopback interfaces (`127.0.0.1`, `localhost`, `::1`) are fully accommodated per RFC 8252 Section 7.3 while maintaining strict path and scheme checks against the registered `redirect_uris`.
    - **Anti-DoS Caching & Limits**: Fetched documents are cached in-memory with automatic TTL (honoring `Cache-Control: max-age` or default 1 hour). Response body size is bounded to 64KB with a 5-second timeout and redirects are prohibited.
-   - **RFC 8414 Discovery**: Automatically advertises `"client_id_metadata_document_supported": true` at `/.well-known/oauth-authorization-server`.
 
 ### 2.2. Zero-Knowledge Cryptographic Storage & Distributed State in Redis
 * **Distributed State**: All pending login states (`mcp:pending_auth:`) and authorization codes (`mcp:auth_code:`) are distributed in Redis with automatic TTLs, fully supporting horizontal scaling (Horizontal Pod Autoscaling / Multi-replica).
@@ -240,6 +287,23 @@ helm install grafana-mcp oci://ghcr.io/devopssavvy/charts/grafana-mcp \
   --set httpRoute.enabled=true
 ```
 
+#### Client protocols and static client registry
+
+`oauthProxy.clientProtocols` renders `OAUTH_CLIENT_PROTOCOLS`, and `oauthProxy.oauthClients` renders the static registry into a ConfigMap mounted as `OAUTH_CLIENTS_FILE`:
+
+```yaml
+oauthProxy:
+  clientProtocols: [cimd, dcr]
+  oauthClients:
+    - client_id: web-agent
+      client_name: Web Agent
+      redirect_uris:
+        - https://agent.company.com/oauth/callback
+    - client_id: named-cli   # no redirect_uris: loopback policy
+```
+
+The chart does not render its own `OAUTH_CLIENT_PROTOCOLS` when `oauthProxy.extraEnv` already sets `OAUTH_CLIENT_PROTOCOLS` or the legacy `CIMD_ENFORCEMENT`, so an existing `extraEnv` setting keeps applying after an upgrade. See [Example D in the chart README](charts/grafana-mcp/README.md#example-d-oauth-client-registration-cimd-dcr-and-static-registry).
+
 Features include dual-container sidecar architecture with strict loopback isolation (`127.0.0.1`), Kubernetes Gateway API (`HTTPRoute` v1) and Ingress support, official Linux Foundation Valkey session store with mTLS, restrictive NetworkPolicies, and hardened security contexts. See the [Helm Chart Documentation](charts/grafana-mcp/README.md) for complete details.
 
 ---
@@ -279,6 +343,11 @@ Users **only need to enter the URL** into the MCP client configuration file.
 5. The Agent automatically exchanges the code for tokens and persists them securely on your local machine.
 6. All Prometheus/Loki queries from the Agent immediately execute with your exact user authorization and claims!
 
+### Client identification
+- **CIMD-capable clients** use their metadata document URL as `client_id` and need no configuration on the gateway.
+- **DCR-capable clients** call `registration_endpoint` and onboard automatically with the default protocols: loopback redirects resolve to `grafana-mcp-cli`, and https redirects resolve to the registry entry that declares them.
+- **Clients without DCR or CIMD** can be configured manually with `client_id: grafana-mcp-cli` (loopback redirects) or the `client_id` of a named registry entry.
+
 ---
 
 ## 5. Running the Test Suite
@@ -292,10 +361,11 @@ go test -v -count=1 -race ./...
 
 100% verified automated test scenarios:
 - [x] **`pkg/cimd`**: Verifies Client ID Metadata Document (CIMD) validation per `draft-ietf-oauth-client-id-metadata-document`, RFC 8252 Section 7.3 dynamic loopback port matching, DNS pinning SSRF defenses (blocking private/link-local/cloud-metadata CIDRs), distributed Redis caching (`mcp:cimd:<sha256>`), Two-Tier L1/L2 caching, and 64KB body bounds.
-- [x] **`pkg/config`**: Verifies configuration loading from environment variables, including `CIMD_ENFORCEMENT`, `CIMD_ALLOW_INSECURE_HTTP`, and `CIMD_CACHE_TTL`.
+- [x] **`pkg/clients`**: Verifies `OAUTH_CLIENT_PROTOCOLS` parsing, the legacy `CIMD_ENFORCEMENT` mapping, static registry YAML validation, per-client redirect matching, and `/register` matching order.
+- [x] **`pkg/config`**: Verifies configuration loading from environment variables, including `OAUTH_CLIENT_PROTOCOLS` resolution with the legacy `CIMD_ENFORCEMENT` mapping, `OAUTH_CLIENTS_FILE`, `CIMD_ALLOW_INSECURE_HTTP`, and `CIMD_CACHE_TTL`.
 - [x] **`pkg/crypto`**: Verifies HMAC-SHA3-512, HKDF-SHA3-512, Argon2id, XChaCha20-Poly1305 AEAD encryption/decryption, and tamper resistance.
 - [x] **`pkg/store`**: Verifies Zero-Knowledge encryption in Redis, ensures raw storage contains no plaintext tokens or sessions, verifies session updates and refresh token rotation.
-- [x] **`pkg/oauth`**: Verifies RFC 9728 & RFC 8414 metadata, blocks Open Redirects against external redirect_uris, rejects forged sessions, enforces CIMD validation and client_id consistency, and validates the complete PKCE S256 lifecycle and refresh flow.
+- [x] **`pkg/oauth`**: Verifies RFC 9728 & RFC 8414 metadata, blocks Open Redirects against external redirect_uris, rejects forged sessions, enforces CIMD validation and client_id consistency, verifies stateless `/mcp/auth/register` responses and per-client redirect enforcement across protocol sets, and validates the complete PKCE S256 lifecycle and refresh flow.
 - [x] **`pkg/extauthz`**: Verifies gRPC Check requests, verifies RFC 9728 challenge headers on missing tokens, extracts Bearer tokens, strips Authorization headers, and injects `Cookie: grafana_session=...`.
 - [x] **`test/e2e_test.go`**: Simulates the complete End-to-End flow: Web User, Coding Agent automated MCP OAuth Discovery, Envoy Gateway, `mcp-grafana`, CIMD enforcement, and Grafana Datasource OAuth Passthru.
 
