@@ -47,10 +47,10 @@ func (h *Handler) classifyClient(clientID string) (clientKind, *clients.Client, 
 	return 0, nil, errUnknownClient
 }
 
-// redirectAllowed is the static redirect policy re-checked before issuing an authorization code
-// redirect: registry clients may only use their own redirect_uris, every other client is limited
-// to loopback redirect URIs. It must be called with the original redirect_uri, before code and
-// state are appended.
+// redirectAllowed is the static redirect policy re-checked before an authorization code is stored
+// and returned: registry clients may only use their own redirect_uris, every other client is
+// limited to loopback redirect URIs. It must be called with the original redirect_uri, before code
+// and state are appended.
 func (h *Handler) redirectAllowed(clientID, redirectURI string) bool {
 	kind, c, err := h.classifyClient(clientID)
 	if err != nil {

@@ -37,6 +37,7 @@ const (
 
 type policyEnv struct {
 	h           *oauth.Handler
+	cfg         oauth.Config
 	st          *store.RedisSessionStore
 	mockGrafana *httptest.Server
 	cimdID      string
@@ -86,7 +87,30 @@ func newPolicyEnv(t *testing.T, protocols clients.Protocols, mutate ...func(*oau
 	}
 	h := oauth.NewHandler(cfg, st)
 	t.Cleanup(h.Close)
-	return &policyEnv{h: h, st: st, mockGrafana: mockGrafana, cimdID: mockCIMD.URL + "/oauth/client.json"}
+	return &policyEnv{h: h, cfg: cfg, st: st, mockGrafana: mockGrafana, cimdID: mockCIMD.URL + "/oauth/client.json"}
+}
+
+// replica returns a second handler that shares this environment's Redis store and mock Grafana but
+// runs with a different client configuration, like a replica that has already picked up a changed
+// registry or protocol set during a rollout.
+func (e *policyEnv) replica(t *testing.T, protocols clients.Protocols, registryYAML string) *oauth.Handler {
+	t.Helper()
+	reg, err := clients.ParseRegistry([]byte(registryYAML))
+	require.NoError(t, err)
+	cfg := e.cfg
+	cfg.ClientProtocols = protocols
+	cfg.ClientRegistry = reg
+	h := oauth.NewHandler(cfg, e.st)
+	t.Cleanup(h.Close)
+	return h
+}
+
+// authCodeKeys returns the authorization code keys currently stored in Redis.
+func (e *policyEnv) authCodeKeys(t *testing.T) []string {
+	t.Helper()
+	keys, err := e.st.Client().Keys(context.Background(), "mcp:auth_code:*").Result()
+	require.NoError(t, err)
+	return keys
 }
 
 func (e *policyEnv) login(clientID, redirectURI, state string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
@@ -112,28 +136,35 @@ func (e *policyEnv) login(clientID, redirectURI, state string, cookies ...*http.
 }
 
 func (e *policyEnv) token(form url.Values) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/mcp/auth/token", strings.NewReader(form.Encode()))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	rec := httptest.NewRecorder()
-	e.h.HandleToken(rec, req)
-	return rec
+	return tokenOn(e.h, form)
 }
 
 func (e *policyEnv) revoke(form url.Values) *httptest.ResponseRecorder {
-	req := httptest.NewRequest(http.MethodPost, "/mcp/auth/revoke", strings.NewReader(form.Encode()))
+	return revokeOn(e.h, form)
+}
+
+func tokenOn(h *oauth.Handler, form url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/mcp/auth/token", strings.NewReader(form.Encode()))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	rec := httptest.NewRecorder()
-	e.h.HandleRevoke(rec, req)
+	h.HandleToken(rec, req)
 	return rec
 }
 
-// completeLogin runs login and callback and returns the authorization code redirect location.
-func (e *policyEnv) completeLogin(t *testing.T, clientID, redirectURI, state string) *url.URL {
+func revokeOn(h *oauth.Handler, form url.Values) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, "/mcp/auth/revoke", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec := httptest.NewRecorder()
+	h.HandleRevoke(rec, req)
+	return rec
+}
+
+// callbackOn delivers the Grafana SSO callback for a login response to handler h, using the
+// dedicated MCP Grafana session cookie.
+func callbackOn(t *testing.T, h *oauth.Handler, loginRec *httptest.ResponseRecorder) *httptest.ResponseRecorder {
 	t.Helper()
-	rec := e.login(clientID, redirectURI, state)
-	require.Equal(t, http.StatusFound, rec.Code, rec.Body.String())
 	var stateCookie *http.Cookie
-	for _, c := range rec.Result().Cookies() {
+	for _, c := range loginRec.Result().Cookies() {
 		if c.Name == "mcp_auth_state" {
 			stateCookie = c
 		}
@@ -144,7 +175,16 @@ func (e *policyEnv) completeLogin(t *testing.T, clientID, redirectURI, state str
 	cbReq.AddCookie(stateCookie)
 	cbReq.AddCookie(&http.Cookie{Name: "grafana_session", Value: "valid_grafana_session_123"})
 	cbRec := httptest.NewRecorder()
-	e.h.HandleCallback(cbRec, cbReq)
+	h.HandleCallback(cbRec, cbReq)
+	return cbRec
+}
+
+// completeLogin runs login and callback and returns the authorization code redirect location.
+func (e *policyEnv) completeLogin(t *testing.T, clientID, redirectURI, state string) *url.URL {
+	t.Helper()
+	rec := e.login(clientID, redirectURI, state)
+	require.Equal(t, http.StatusFound, rec.Code, rec.Body.String())
+	cbRec := callbackOn(t, e.h, rec)
 	require.Equal(t, http.StatusFound, cbRec.Code, cbRec.Body.String())
 	loc, err := url.Parse(cbRec.Header().Get("Location"))
 	require.NoError(t, err)
@@ -390,9 +430,11 @@ func TestClientPolicy_UnknownClientIDRejected(t *testing.T) {
 
 	t.Run("revoke", func(t *testing.T) {
 		env.saveRefreshSession(t, "mcp_rt_policy_unknown_revoke", "web-app")
+		// An unknown client_id still fails the binding check against the session's client_id
 		rec := env.revoke(url.Values{"token": {"mcp_rt_policy_unknown_revoke"}, "client_id": {"unknown-app"}})
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
-		assert.Contains(t, rec.Body.String(), "invalid_client")
+		assert.Contains(t, rec.Body.String(), "invalid_grant")
+		assert.Contains(t, rec.Body.String(), "client_id mismatch")
 
 		revoked := env.revoke(url.Values{"token": {"mcp_rt_policy_unknown_revoke"}, "client_id": {"web-app"}})
 		assert.Equal(t, http.StatusOK, revoked.Code)
@@ -469,4 +511,147 @@ func TestClientPolicy_LegacyCIMDEnforcementFallback(t *testing.T) {
 	env = newPolicyEnv(t, clients.Protocols{}, func(c *oauth.Config) { c.CIMDEnforcement = "permissive" })
 	rec = env.login("opaque-agent", policyLoopbackURI, "")
 	assert.Equal(t, http.StatusFound, rec.Code)
+}
+
+// registryWithoutWebApp keeps named-cli but drops web-app, as after an operator removed the client.
+const registryWithoutWebApp = `
+clients:
+  - client_id: named-cli
+`
+
+// registryWithMovedWebApp keeps web-app but registers a different redirect URI for it.
+const registryWithMovedWebApp = `
+clients:
+  - client_id: web-app
+    redirect_uris:
+      - https://app.example.com/oauth/new-callback
+`
+
+func TestClientPolicy_CallbackRejectsRedirectNoLongerAllowed(t *testing.T) {
+	cases := []struct {
+		name      string
+		protocols clients.Protocols
+		registry  string
+	}{
+		{name: "client removed from the registry", protocols: clients.Protocols{CIMD: true, DCR: true}, registry: registryWithoutWebApp},
+		{name: "registered redirect URI changed", protocols: clients.Protocols{CIMD: true, DCR: true}, registry: registryWithMovedWebApp},
+		{name: "dcr protocol disabled", protocols: clients.Protocols{CIMD: true}, registry: policyRegistryYAML},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true}, func(c *oauth.Config) { c.ForceDedicatedSession = true })
+			changed := env.replica(t, tc.protocols, tc.registry)
+
+			loginRec := env.login("web-app", policyRegisteredURI, "st-cb", &http.Cookie{Name: "grafana_session", Value: "original_browser_session"})
+			require.Equal(t, http.StatusFound, loginRec.Code, loginRec.Body.String())
+
+			cbRec := callbackOn(t, changed, loginRec)
+			assert.Equal(t, http.StatusBadRequest, cbRec.Code)
+			assert.Contains(t, cbRec.Body.String(), "not allowed for this client")
+			assert.Empty(t, cbRec.Header().Get("Location"))
+			assert.Empty(t, env.authCodeKeys(t), "a rejected callback must not leave an authorization code in Redis")
+
+			var restored string
+			for _, c := range cbRec.Result().Cookies() {
+				if c.Name == "grafana_session" {
+					restored = c.Value
+				}
+			}
+			assert.Equal(t, "original_browser_session", restored, "the user's original browser session is restored on rejection")
+		})
+	}
+}
+
+func TestClientPolicy_ProtocolChangeBetweenLoginAndToken(t *testing.T) {
+	permissive := clients.Protocols{CIMD: true, DCR: true, Unverified: true}
+	verifier, _ := generateTestPKCE()
+
+	t.Run("code issued without client_id is not redeemable once verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, permissive)
+		strict := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, policyRegistryYAML)
+
+		loc := env.completeLogin(t, "", policyLoopbackURI, "")
+		form := url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}, "code_verifier": {verifier}, "redirect_uri": {policyLoopbackURI}}
+		rec := tokenOn(strict, form)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "client_id parameter is required")
+
+		// The rejection ran before the code was consumed
+		assert.Equal(t, http.StatusOK, env.token(form).Code)
+	})
+
+	t.Run("refresh without client_id is rejected once verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, permissive)
+		strict := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, policyRegistryYAML)
+
+		env.saveRefreshSession(t, "mcp_rt_policy_downgrade", "")
+		form := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"mcp_rt_policy_downgrade"}}
+		rec := tokenOn(strict, form)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_client")
+
+		assert.Equal(t, http.StatusOK, env.token(form).Code, "the refresh token was not consumed by the rejection")
+	})
+
+	t.Run("code for a client removed from the registry is not redeemable", func(t *testing.T) {
+		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true})
+		removed := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, registryWithoutWebApp)
+
+		loc := env.completeLogin(t, "web-app", policyRegisteredURI, "")
+		form := url.Values{"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")}, "code_verifier": {verifier}, "redirect_uri": {policyRegisteredURI}, "client_id": {"web-app"}}
+		rec := tokenOn(removed, form)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "invalid_client")
+		assert.Contains(t, rec.Body.String(), "not recognized")
+	})
+}
+
+func TestClientPolicy_RevokeByInadmissibleClient(t *testing.T) {
+	cases := []struct {
+		name      string
+		protocols clients.Protocols
+		registry  string
+	}{
+		{name: "client removed from the registry", protocols: clients.Protocols{CIMD: true, DCR: true}, registry: registryWithoutWebApp},
+		{name: "dcr protocol disabled", protocols: clients.Protocols{CIMD: true}, registry: policyRegistryYAML},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true})
+			changed := env.replica(t, tc.protocols, tc.registry)
+			ctx := context.Background()
+
+			env.saveRefreshSession(t, "mcp_rt_policy_removed", "web-app")
+
+			// A different client_id still fails the binding check and revokes nothing
+			mismatch := revokeOn(changed, url.Values{"token": {"mcp_rt_policy_removed"}, "client_id": {"named-cli"}})
+			assert.Equal(t, http.StatusBadRequest, mismatch.Code)
+			assert.Contains(t, mismatch.Body.String(), "invalid_grant")
+			_, err := env.st.GetRefreshSession(ctx, "mcp_rt_policy_removed")
+			require.NoError(t, err)
+
+			// The client_id bound to the session can still revoke its own token
+			rec := revokeOn(changed, url.Values{"token": {"mcp_rt_policy_removed"}, "client_id": {"web-app"}})
+			assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			_, err = env.st.GetRefreshSession(ctx, "mcp_rt_policy_removed")
+			assert.Error(t, err)
+			_, err = env.st.GetSession(ctx, "mcp_at_for_mcp_rt_policy_removed")
+			assert.Error(t, err, "the paired access token is revoked too")
+
+			// Token and refresh grants keep rejecting the inadmissible client
+			env.saveRefreshSession(t, "mcp_rt_policy_removed_refresh", "web-app")
+			refresh := tokenOn(changed, url.Values{"grant_type": {"refresh_token"}, "refresh_token": {"mcp_rt_policy_removed_refresh"}, "client_id": {"web-app"}})
+			assert.Equal(t, http.StatusBadRequest, refresh.Code)
+			assert.Contains(t, refresh.Body.String(), "invalid_client")
+		})
+	}
+
+	t.Run("client_id stays mandatory when verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true})
+		changed := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, registryWithoutWebApp)
+		env.saveRefreshSession(t, "mcp_rt_policy_removed_missing", "web-app")
+		rec := revokeOn(changed, url.Values{"token": {"mcp_rt_policy_removed_missing"}})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "client_id parameter is required")
+	})
 }

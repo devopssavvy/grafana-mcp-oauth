@@ -127,6 +127,10 @@ func TestParseRegistry_Errors(t *testing.T) {
 		{name: "custom scheme", data: "clients:\n  - client_id: a\n    redirect_uris: [\"myapp://callback\"]\n", wantErr: "scheme"},
 		{name: "plain http to non-loopback", data: "clients:\n  - client_id: a\n    redirect_uris: [\"http://app.example.com/cb\"]\n", wantErr: "loopback"},
 		{name: "missing host", data: "clients:\n  - client_id: a\n    redirect_uris: [\"https:///cb\"]\n", wantErr: "host"},
+		{name: "explicit empty redirect_uris", data: "clients:\n  - client_id: a\n    redirect_uris: []\n", wantErr: "omit the key to use the loopback policy"},
+		{name: "null redirect_uris", data: "clients:\n  - client_id: a\n    redirect_uris:\n", wantErr: "omit the key to use the loopback policy"},
+		{name: "scalar redirect_uris", data: "clients:\n  - client_id: a\n    redirect_uris: https://a.example.com/cb\n", wantErr: "list of strings"},
+		{name: "userinfo in redirect URI", data: "clients:\n  - client_id: a\n    redirect_uris: [\"http://user@127.0.0.1/cb\"]\n", wantErr: "userinfo"},
 		{name: "second entry reports its index", data: "clients:\n  - client_id: ok\n  - client_id: bad\n    redirect_uris: [\"ftp://x\"]\n", wantErr: "clients[1] (client_id \"bad\")"},
 	}
 	for _, tc := range tests {
@@ -164,6 +168,8 @@ func TestClient_AllowsRedirectURI(t *testing.T) {
 	assert.False(t, loop.AllowsRedirectURI("http://localhost:53111/callback"), "loopback match keeps the host")
 
 	named, _ := r.Lookup("named-cli")
+	assert.True(t, named.AllowsRedirectURI("http://localhost:1234/anything?x=y"), "loopback policy accepts any loopback path and query")
+
 	assert.True(t, named.AllowsRedirectURI("http://localhost:1234/anything"))
 	assert.True(t, named.AllowsRedirectURI("http://[::1]:9/cb"))
 	assert.True(t, named.AllowsRedirectURI("http://127.0.0.1/"))
@@ -280,4 +286,47 @@ func TestLoadRegistry(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "parse client registry")
 	})
+}
+
+func TestClient_AllowsRedirectURI_ExplicitLoopbackIsStrict(t *testing.T) {
+	r := mustParse(t, `
+clients:
+  - client_id: loopback-strict
+    redirect_uris:
+      - http://127.0.0.1/cb
+      - http://[::1]/cb?mode=ide
+`)
+	c, ok := r.Lookup("loopback-strict")
+	require.True(t, ok)
+
+	allowed := []string{
+		"http://127.0.0.1/cb",
+		"http://127.0.0.1:9999/cb",
+		"http://[::1]:4711/cb?mode=ide",
+		"HTTP://127.0.0.1:9999/cb",
+	}
+	for _, uri := range allowed {
+		assert.True(t, c.AllowsRedirectURI(uri), "port variation must be allowed: %s", uri)
+	}
+
+	rejected := map[string]string{
+		"http://127.0.0.1:9999/cb?x=y":           "query added",
+		"http://127.0.0.1:9999/cb?":              "empty query marker is not the registered query",
+		"http://[::1]:4711/cb":                   "registered query dropped",
+		"http://[::1]:4711/cb?mode=other":        "query changed",
+		"http://u@127.0.0.1:9999/cb":             "userinfo",
+		"http://u:p@127.0.0.1/cb":                "userinfo with password",
+		"http://127.0.0.1:9999/cb/":              "trailing slash",
+		"http://127.0.0.1:9999/other":            "path mismatch",
+		"http://127.0.0.1:9999/CB":               "path case",
+		"http://127.0.0.1:9999/c%62":             "escaped path",
+		"http://127.0.0.1:9999/":                 "root path",
+		"http://localhost:9999/cb":               "host mismatch",
+		"https://127.0.0.1:9999/cb":              "scheme mismatch",
+		"http://127.0.0.1:9999/cb#frag":          "fragment",
+		"http://evil.example.com\\@127.0.0.1/cb": "backslash userinfo",
+	}
+	for uri, reason := range rejected {
+		assert.False(t, c.AllowsRedirectURI(uri), "%s must be rejected: %s", uri, reason)
+	}
 }

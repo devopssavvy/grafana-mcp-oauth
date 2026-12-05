@@ -25,9 +25,9 @@ const defaultCLIClientName = "Grafana MCP CLI"
 
 // Client is a statically registered public OAuth client. Values are read-only after load.
 type Client struct {
-	ClientID     string   `yaml:"client_id"`
-	ClientName   string   `yaml:"client_name"`
-	RedirectURIs []string `yaml:"redirect_uris"`
+	ClientID     string
+	ClientName   string
+	RedirectURIs []string
 }
 
 // LoopbackPolicy reports whether the client has no explicit redirect_uris and therefore accepts
@@ -37,13 +37,40 @@ func (c *Client) LoopbackPolicy() bool {
 }
 
 // AllowsRedirectURI reports whether uri is an acceptable redirect target for this client.
-// Explicit redirect_uris require an exact match, except that loopback entries accept any port
-// for the same scheme, host and path (RFC 8252 Section 7.3).
+// Explicit redirect_uris require an exact string match. The only exception is a registered
+// loopback entry, which also accepts a request that differs from it in the port alone (RFC 8252
+// Section 7.3): scheme and host compare case-insensitively, while the escaped path and the query
+// string must be identical and userinfo is never accepted.
 func (c *Client) AllowsRedirectURI(uri string) bool {
 	if c.LoopbackPolicy() {
 		return IsLoopbackRedirectURI(uri)
 	}
-	return cimd.ValidateRedirectURI(&cimd.Document{RedirectURIs: c.RedirectURIs}, uri)
+	if strings.Contains(uri, "#") {
+		return false
+	}
+	for _, allowed := range c.RedirectURIs {
+		if allowed == uri {
+			return true
+		}
+	}
+
+	req, err := url.Parse(uri)
+	if err != nil || req.User != nil || !IsLoopbackRedirectURI(uri) {
+		return false
+	}
+	for _, allowed := range c.RedirectURIs {
+		reg, err := url.Parse(allowed)
+		if err != nil || reg.User != nil || !cimd.IsLoopbackHost(reg.Hostname()) {
+			continue
+		}
+		if strings.EqualFold(reg.Scheme, req.Scheme) &&
+			strings.EqualFold(reg.Hostname(), req.Hostname()) &&
+			reg.EscapedPath() == req.EscapedPath() &&
+			reg.RawQuery == req.RawQuery && reg.ForceQuery == req.ForceQuery {
+			return true
+		}
+	}
+	return false
 }
 
 // Registry is the immutable static client registry loaded from OAUTH_CLIENTS_FILE.
@@ -64,7 +91,31 @@ func defaultCLIClient() *Client {
 }
 
 type registryFile struct {
-	Clients []Client `yaml:"clients"`
+	Clients []clientEntry `yaml:"clients"`
+}
+
+// clientEntry is the YAML shape of one registry entry. redirect_uris is kept as a raw node so an
+// omitted key (loopback policy) can be told apart from an explicit empty list or null, which is
+// rejected rather than silently widened to the loopback policy.
+type clientEntry struct {
+	ClientID     string    `yaml:"client_id"`
+	ClientName   string    `yaml:"client_name"`
+	RedirectURIs yaml.Node `yaml:"redirect_uris"`
+}
+
+func (e *clientEntry) toClient() (*Client, error) {
+	c := &Client{ClientID: e.ClientID, ClientName: e.ClientName}
+	node := &e.RedirectURIs
+	if node.Kind == 0 {
+		return c, nil // key omitted: loopback policy
+	}
+	if node.Tag == "!!null" || (node.Kind == yaml.SequenceNode && len(node.Content) == 0) {
+		return nil, errors.New("redirect_uris must not be empty or null; omit the key to use the loopback policy")
+	}
+	if err := node.Decode(&c.RedirectURIs); err != nil {
+		return nil, fmt.Errorf("redirect_uris must be a list of strings: %w", err)
+	}
+	return c, nil
 }
 
 // ParseRegistry decodes and validates a YAML client registry. Unknown keys are rejected and an
@@ -86,9 +137,12 @@ func ParseRegistry(data []byte) (*Registry, error) {
 		byID:    make(map[string]*Client, len(file.Clients)+1),
 	}
 	for i := range file.Clients {
-		c := &file.Clients[i]
-		if err := validateClient(c); err != nil {
-			return nil, fmt.Errorf("clients[%d] (client_id %q): %w", i, c.ClientID, err)
+		c, err := file.Clients[i].toClient()
+		if err == nil {
+			err = validateClient(c)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("clients[%d] (client_id %q): %w", i, file.Clients[i].ClientID, err)
 		}
 		if _, dup := r.byID[c.ClientID]; dup {
 			return nil, fmt.Errorf("clients[%d] (client_id %q): duplicate client_id", i, c.ClientID)
@@ -234,6 +288,9 @@ func validateClient(c *Client) error {
 			return fmt.Errorf("redirect_uri %q: %w", raw, err)
 		}
 		u, _ := url.Parse(raw) // already validated above
+		if u.User != nil {
+			return fmt.Errorf("redirect_uri %q: userinfo is not allowed", raw)
+		}
 		if u.Scheme == "http" && !cimd.IsLoopbackHost(u.Hostname()) {
 			return fmt.Errorf("redirect_uri %q: plain http is only allowed for loopback hosts", raw)
 		}

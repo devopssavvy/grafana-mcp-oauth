@@ -329,6 +329,13 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		if origBrowserSession != "" {
 			userInfo, err := h.fetchGrafanaUser(r.Context(), origBrowserSession)
 			if err == nil && userInfo != nil {
+				// Check the redirect target before any authorization code is stored
+				redirectTarget, err := url.Parse(redirectURI)
+				if err != nil || !h.redirectAllowed(clientID, redirectURI) {
+					http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
+					return
+				}
+
 				authCode, err := crypto.GenerateRandomToken("mcp_code_", 32)
 				if err != nil {
 					http.Error(w, "failed to generate authorization code", http.StatusInternalServerError)
@@ -352,12 +359,6 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 					return
 				}
 
-				redirectTarget, err := url.Parse(redirectURI)
-				if err != nil {
-					http.Error(w, "invalid redirect target", http.StatusBadRequest)
-					return
-				}
-
 				tq := redirectTarget.Query()
 				tq.Set("code", authCode)
 				if clientState != "" {
@@ -370,10 +371,6 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 					"username", userInfo.Login,
 				)
 
-				if !h.redirectAllowed(clientID, redirectURI) {
-					http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
-					return
-				}
 				w.Header().Set("Location", redirectTarget.String())
 				w.WriteHeader(http.StatusFound)
 				return
@@ -548,6 +545,20 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// If this was an OAuth 2.1 Authorization Code Flow from an MCP Client
 	if req.RedirectURI != "" {
+		// Re-check the original redirect_uri against the client's current redirect policy before any
+		// authorization code is stored. Replicas can briefly disagree during a registry rollout, so a
+		// rejection must leave no unused code behind and must still restore the user's browser session.
+		redirectTarget, err := url.Parse(req.RedirectURI)
+		if err != nil || !h.redirectAllowed(req.ClientID, req.RedirectURI) {
+			h.cfg.Logger.Warn("Callback rejected: redirect_uri is no longer allowed for this client",
+				"client_id", req.ClientID,
+				"redirect_uri", req.RedirectURI,
+			)
+			h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo)
+			http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
+			return
+		}
+
 		// Generate one-time Authorization Code
 		authCode, err := crypto.GenerateRandomToken("mcp_code_", 32)
 		if err != nil {
@@ -572,12 +583,6 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		redirectTarget, err := url.Parse(req.RedirectURI)
-		if err != nil {
-			http.Error(w, "invalid redirect target", http.StatusBadRequest)
-			return
-		}
-
 		q := redirectTarget.Query()
 		q.Set("code", authCode)
 		if req.ClientState != "" {
@@ -589,12 +594,6 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			"redirect_uri", req.RedirectURI,
 			"username", userInfo.Login,
 		)
-
-		// Re-check the original redirect_uri against the client's redirect policy before redirecting
-		if !h.redirectAllowed(req.ClientID, req.RedirectURI) {
-			http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
-			return
-		}
 
 		// Restore original web session cookie to the browser if a distinct session existed prior to MCP login.
 		// This keeps the user's web dashboards active on their original session while the MCP proxy operates
@@ -967,9 +966,10 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 		return
 	}
-	if h.rejectInadmissibleClient(w, reqClientID) {
-		return
-	}
+	// Revocation is purely subtractive and the token itself proves possession, so a client_id that is
+	// no longer admissible (removed from the registry or its protocol disabled) may still revoke the
+	// tokens bound to it. The constant-time binding check against the session's client_id below
+	// remains the authority.
 
 	var session *store.SessionData
 	var isAccessToken bool

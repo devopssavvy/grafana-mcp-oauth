@@ -127,7 +127,7 @@ Key capabilities:
    | `dcr` | A `client_id` from the static registry, including the implicit `grafana-mcp-cli`. Also enables `POST /mcp/auth/register` | The entry's own `redirect_uris`, or any loopback URI when the entry declares none |
    | `unverified` | Any other `client_id`, including an empty one, without verification | Loopback only |
 
-   The gateway resolves a `client_id` at login, token, refresh and revoke in this order: an empty id is accepted only with `unverified`; a URL-shaped id goes to CIMD when `cimd` is enabled; an id found in the registry goes to the registry when `dcr` is enabled; any other id is accepted only with `unverified`. Everything else gets HTTP 400 `invalid_client`. On the token, refresh and revoke endpoints this check runs before an authorization code or refresh token is consumed.
+   The gateway resolves a `client_id` at login, token and refresh in this order: an empty id is accepted only with `unverified`; a URL-shaped id goes to CIMD when `cimd` is enabled; an id found in the registry goes to the registry when `dcr` is enabled; any other id is accepted only with `unverified`. Everything else gets HTTP 400 `invalid_client`. On the token and refresh endpoints this check runs before an authorization code or refresh token is consumed. Revocation (`/mcp/auth/revoke`) does not require the `client_id` to still be admissible: it requires a `client_id` when `unverified` is disabled or the token is bound to a client, and that `client_id` must match the one bound to the token (constant-time comparison, otherwise HTTP 400 `invalid_grant`).
 
    **Legacy `CIMD_ENFORCEMENT` (deprecated).** The variable and the `-cimd-enforcement` flag apply only when `OAUTH_CLIENT_PROTOCOLS` is unset or empty: `required` maps to `cimd`, `permissive` to `cimd,unverified`, `disabled` to `unverified`, and any other value to `cimd`. Using it always logs a deprecation warning that names the equivalent `OAUTH_CLIENT_PROTOCOLS` value. When both are set, `OAUTH_CLIENT_PROTOCOLS` wins and the legacy value is ignored with a warning.
 
@@ -145,8 +145,8 @@ Key capabilities:
        client_name: Named CLI
    ```
 
-   - Each entry has `client_id` (required), `client_name` and `redirect_uris` (optional). Unknown keys, a second YAML document, an empty, duplicate or whitespace-containing `client_id`, or a `client_id` starting with `http://` or `https://` (reserved for CIMD) are rejected.
-   - Each `redirect_uris` entry must be an absolute `http` or `https` URI with a host and without a fragment; plain `http` is allowed only for loopback hosts. A loopback entry matches any port for the same scheme, host and path (RFC 8252 Section 7.3); other entries need an exact match.
+   - Each entry has `client_id` (required), `client_name` and `redirect_uris` (optional). Unknown keys, a second YAML document, an empty, duplicate or whitespace-containing `client_id`, or a `client_id` starting with `http://` or `https://` (reserved for CIMD) are rejected. Omit `redirect_uris` to use the loopback policy; an explicitly empty (`redirect_uris: []`) or null list is rejected.
+   - Each `redirect_uris` entry must be an absolute `http` or `https` URI with a host, without userinfo and without a fragment; plain `http` is allowed only for loopback hosts. A requested redirect URI must match a registered entry exactly. For a registered loopback entry only the port may differ (RFC 8252 Section 7.3): scheme and host compare case-insensitively, while the path (no trailing-slash normalization) and the query string must be identical, and a request with userinfo is rejected.
    - An invalid or unreadable file makes startup fail with exit code 1.
    - `grafana-mcp-cli` is always present while `dcr` is enabled, even without a file, and uses the loopback policy. An entry with `client_id: grafana-mcp-cli` replaces it.
 
@@ -161,7 +161,8 @@ Key capabilities:
 
    **Operational notes.**
    - Registry changes take effect only after a restart. The Helm chart rolls the pods automatically through a checksum annotation.
-   - Removing a client from the registry, or removing a protocol, makes refresh and revoke requests from affected clients fail with `invalid_client`, so their users must log in again once the current access token expires.
+   - Removing a client from the registry, or removing a protocol, makes token and refresh requests from affected clients fail with `invalid_client`, so their users must log in again once the current access token expires. Revocation keeps working for tokens already bound to that `client_id`, so they can still be revoked through RFC 7009.
+   - If a login callback reaches a replica whose registry or protocol set no longer allows the original `redirect_uri`, the callback returns HTTP 400 without storing an authorization code and still restores the user's original Grafana browser session.
    - During a rolling upgrade, replicas on the old and new versions briefly answer discovery and `client_id` checks differently.
 
    **CIMD verification details** (`cimd` protocol):
@@ -301,7 +302,7 @@ oauthProxy:
     - client_id: named-cli   # no redirect_uris: loopback policy
 ```
 
-Because the chart sets `OAUTH_CLIENT_PROTOCOLS` by default, a legacy `CIMD_ENFORCEMENT` entry in `oauthProxy.extraEnv` is ignored. Set `clientProtocols: []` to keep the legacy variable effective. See [Example D in the chart README](charts/grafana-mcp/README.md#example-d-oauth-client-registration-cimd-dcr-and-static-registry).
+The chart does not render its own `OAUTH_CLIENT_PROTOCOLS` when `oauthProxy.extraEnv` already sets `OAUTH_CLIENT_PROTOCOLS` or the legacy `CIMD_ENFORCEMENT`, so an existing `extraEnv` setting keeps applying after an upgrade. See [Example D in the chart README](charts/grafana-mcp/README.md#example-d-oauth-client-registration-cimd-dcr-and-static-registry).
 
 Features include dual-container sidecar architecture with strict loopback isolation (`127.0.0.1`), Kubernetes Gateway API (`HTTPRoute` v1) and Ingress support, official Linux Foundation Valkey session store with mTLS, restrictive NetworkPolicies, and hardened security contexts. See the [Helm Chart Documentation](charts/grafana-mcp/README.md) for complete details.
 
