@@ -241,7 +241,7 @@ MCP clients identify themselves through one of three protocols, selected with `O
 - **`dcr`**: the `client_id` comes from an operator-managed static registry (`OAUTH_CLIENTS_FILE`). RFC 7591 Dynamic Client Registration (`POST /mcp/auth/register`) is a stateless facade over that registry: it hands out an existing public `client_id` and never stores a registration.
 - **`unverified`**: any other `client_id`, including an empty one, is accepted without verification, limited to loopback redirects.
 
-"Client verification required" means `unverified` is not enabled. The resolution logic lives in [`pkg/oauth/client_policy.go`](pkg/oauth/client_policy.go) and is applied at login, token and refresh. Revocation only checks that a `client_id` is present when verification is required or the token is bound to a client, and that it matches the token's bound `client_id`, so tokens of a client that was removed from the registry, or whose protocol was disabled, can still be revoked.
+"Client verification required" means `unverified` is not enabled. The resolution logic lives in [`pkg/oauth/client_policy.go`](pkg/oauth/client_policy.go) and is applied at login, token and refresh. Revocation never checks admissibility. For a token bound to a `client_id`, it requires that `client_id` and compares it in constant time; a token bound to an empty `client_id` (issued while `unverified` was enabled) is revoked by presenting the token alone. Tokens of a client that was removed from the registry, or whose protocol was disabled, can therefore still be revoked. Removing a client or protocol does not end access tokens already issued: they keep working, with sliding expiry while in use, until they expire or are revoked.
 
 ### 5.1. Client Resolution & Redirect Validation Flow
 
@@ -284,7 +284,7 @@ flowchart TD
     MatchURI -->|"Yes"| Proceed["Proceed to Grafana SSO Login (HTTP 302)<br/>Callback re-checks the original redirect_uri"]
 ```
 
-The token and refresh endpoints run the same resolution (without the redirect and CIMD fetch steps) before any authorization code or refresh token is consumed, so a rejected `client_id` never burns a single-use credential. On the callback, the original `redirect_uri` is re-checked against the current policy before an authorization code is stored; a rejection stores no code and still restores the user's original browser session, which matters while replicas disagree during a registry rollout.
+The token and refresh endpoints run the same resolution (without the redirect and CIMD fetch steps) before any authorization code or refresh token is consumed, so a rejected `client_id` never burns a single-use credential. On the callback, the original `redirect_uri` is re-checked against the current policy before an authorization code is stored; a rejection stores no code and still restores the user's original browser session, which matters while replicas disagree during a registry rollout. When the original session was restored, the dedicated Grafana session minted for the rejected login is logged out upstream (best effort); the original session is never logged out.
 
 ### 5.2. CIMD Defense-in-Depth
 1. **SSRF Prevention & DNS Pinning**: Outbound fetches resolve hostnames via `net.Resolver` and inspect all returned IP addresses against a comprehensive CIDR blacklist:

@@ -7,7 +7,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -562,6 +564,126 @@ func TestClientPolicy_CallbackRejectsRedirectNoLongerAllowed(t *testing.T) {
 	}
 }
 
+// logoutRecordingGrafana is a mock Grafana that accepts the dedicated and original_* sessions on
+// /api/user and records the session cookie of every /logout call. With failLogout set, /logout drops
+// the connection so the upstream logout returns an error.
+type logoutRecordingGrafana struct {
+	srv        *httptest.Server
+	failLogout bool
+	mu         sync.Mutex
+	loggedOut  []string
+}
+
+func newLogoutRecordingGrafana(t *testing.T, failLogout bool) *logoutRecordingGrafana {
+	t.Helper()
+	g := &logoutRecordingGrafana{failLogout: failLogout}
+	g.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cookie, err := r.Cookie("grafana_session")
+		switch r.URL.Path {
+		case "/api/user":
+			if err != nil || (cookie.Value != "valid_grafana_session_123" && !strings.HasPrefix(cookie.Value, "original_")) {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(oauth.GrafanaUser{ID: 42, Login: "bob", OrgID: 1})
+		case "/logout":
+			if err == nil {
+				g.mu.Lock()
+				g.loggedOut = append(g.loggedOut, cookie.Value)
+				g.mu.Unlock()
+			}
+			if g.failLogout {
+				if hj, ok := w.(http.Hijacker); ok {
+					if conn, _, hjErr := hj.Hijack(); hjErr == nil {
+						_ = conn.Close()
+						return
+					}
+				}
+			}
+			w.WriteHeader(http.StatusOK)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(g.srv.Close)
+	return g
+}
+
+func (g *logoutRecordingGrafana) logouts() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return append([]string(nil), g.loggedOut...)
+}
+
+func TestClientPolicy_RejectedCallbackLogsOutDedicatedSession(t *testing.T) {
+	cases := []struct {
+		name            string
+		originalSession string
+		failLogout      bool
+		wantLogouts     []string
+	}{
+		{
+			name:            "dedicated session is logged out after the original session is restored",
+			originalSession: "original_browser_session",
+			wantLogouts:     []string{"valid_grafana_session_123"},
+		},
+		{
+			name:            "upstream logout failure still rejects the callback",
+			originalSession: "original_browser_session",
+			failLogout:      true,
+			wantLogouts:     []string{"valid_grafana_session_123"},
+		},
+		{
+			name:        "session is kept when there is no original browser session to restore",
+			wantLogouts: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			grafana := newLogoutRecordingGrafana(t, tc.failLogout)
+			env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true}, func(c *oauth.Config) {
+				c.ForceDedicatedSession = true
+				c.GrafanaURL = grafana.srv.URL
+				c.GrafanaPublicURL = grafana.srv.URL
+				c.HTTPClient = grafana.srv.Client()
+			})
+			changed := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, registryWithoutWebApp)
+
+			var cookies []*http.Cookie
+			if tc.originalSession != "" {
+				cookies = append(cookies, &http.Cookie{Name: "grafana_session", Value: tc.originalSession})
+			}
+			loginRec := env.login("web-app", policyRegisteredURI, "st-logout", cookies...)
+			require.Equal(t, http.StatusFound, loginRec.Code, loginRec.Body.String())
+
+			cbRec := callbackOn(t, changed, loginRec)
+			assert.Equal(t, http.StatusBadRequest, cbRec.Code)
+			assert.Contains(t, cbRec.Body.String(), "not allowed for this client")
+
+			var restored string
+			for _, c := range cbRec.Result().Cookies() {
+				if c.Name == "grafana_session" {
+					restored = c.Value
+				}
+			}
+			assert.Equal(t, tc.originalSession, restored)
+
+			// The HTTP client may retry an idempotent GET once after a dropped connection, so compare
+			// the distinct sessions that were logged out.
+			logouts := grafana.logouts()
+			var distinct []string
+			for _, v := range logouts {
+				if !slices.Contains(distinct, v) {
+					distinct = append(distinct, v)
+				}
+			}
+			assert.Equal(t, tc.wantLogouts, distinct)
+			assert.NotContains(t, logouts, "original_browser_session", "the user's original browser session is never logged out")
+		})
+	}
+}
+
 func TestClientPolicy_ProtocolChangeBetweenLoginAndToken(t *testing.T) {
 	permissive := clients.Protocols{CIMD: true, DCR: true, Unverified: true}
 	verifier, _ := generateTestPKCE()
@@ -645,6 +767,65 @@ func TestClientPolicy_RevokeByInadmissibleClient(t *testing.T) {
 			assert.Contains(t, refresh.Body.String(), "invalid_client")
 		})
 	}
+
+	t.Run("token bound to an empty client_id stays revocable once verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true, Unverified: true})
+		strict := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, policyRegistryYAML)
+		ctx := context.Background()
+
+		for _, tc := range []struct {
+			name     string
+			clientID string
+		}{
+			{name: "no client_id", clientID: ""},
+			{name: "arbitrary client_id", clientID: "some-unrelated-client"},
+			{name: "registered client_id", clientID: "web-app"},
+		} {
+			refreshToken := "mcp_rt_empty_bound_" + strings.ReplaceAll(tc.name, " ", "_")
+			env.saveRefreshSession(t, refreshToken, "")
+
+			form := url.Values{"token": {refreshToken}}
+			if tc.clientID != "" {
+				form.Set("client_id", tc.clientID)
+			}
+			rec := revokeOn(strict, form)
+			assert.Equal(t, http.StatusOK, rec.Code, "%s: %s", tc.name, rec.Body.String())
+			_, err := env.st.GetRefreshSession(ctx, refreshToken)
+			assert.Error(t, err, "%s: refresh token is revoked", tc.name)
+			_, err = env.st.GetSession(ctx, "mcp_at_for_"+refreshToken)
+			assert.Error(t, err, "%s: paired access token is revoked", tc.name)
+		}
+	})
+
+	t.Run("unknown token without client_id is still rejected when verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true})
+		rec := env.revoke(url.Values{"token": {"mcp_rt_does_not_exist"}})
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "client_id parameter is required")
+	})
+
+	t.Run("bound token keeps the binding once verification is required", func(t *testing.T) {
+		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true, Unverified: true})
+		strict := env.replica(t, clients.Protocols{CIMD: true, DCR: true}, policyRegistryYAML)
+		ctx := context.Background()
+		env.saveRefreshSession(t, "mcp_rt_bound_strict", "web-app")
+
+		missing := revokeOn(strict, url.Values{"token": {"mcp_rt_bound_strict"}})
+		assert.Equal(t, http.StatusBadRequest, missing.Code)
+		assert.Contains(t, missing.Body.String(), "client_id parameter is required")
+
+		mismatch := revokeOn(strict, url.Values{"token": {"mcp_rt_bound_strict"}, "client_id": {"named-cli"}})
+		assert.Equal(t, http.StatusBadRequest, mismatch.Code)
+		assert.Contains(t, mismatch.Body.String(), "invalid_grant")
+
+		_, err := env.st.GetRefreshSession(ctx, "mcp_rt_bound_strict")
+		require.NoError(t, err, "rejected revocations leave the bound token in place")
+
+		rec := revokeOn(strict, url.Values{"token": {"mcp_rt_bound_strict"}, "client_id": {"web-app"}})
+		assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		_, err = env.st.GetRefreshSession(ctx, "mcp_rt_bound_strict")
+		assert.Error(t, err)
+	})
 
 	t.Run("client_id stays mandatory when verification is required", func(t *testing.T) {
 		env := newPolicyEnv(t, clients.Protocols{CIMD: true, DCR: true})

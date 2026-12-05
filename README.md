@@ -161,7 +161,7 @@ Key capabilities:
 
    **Operational notes.**
    - Registry changes take effect only after a restart. The Helm chart rolls the pods automatically through a checksum annotation.
-   - Removing a client from the registry, or removing a protocol, makes token and refresh requests from affected clients fail with `invalid_client`, so their users must log in again once the current access token expires. Revocation keeps working for tokens already bound to that `client_id`, so they can still be revoked through RFC 7009.
+   - Removing a client from the registry, or removing a protocol, makes new logins, code exchanges and refreshes for that client fail with `invalid_client`. Access tokens already issued keep working until they expire or are revoked, and their expiry slides while they are in use, so operators who need an immediate cut-off must revoke those tokens. Revocation through RFC 7009 keeps working: a token bound to a `client_id` is revoked with that `client_id`, and a token issued without one (while `unverified` was enabled) is revoked by presenting the token alone.
    - If a login callback reaches a replica whose registry or protocol set no longer allows the original `redirect_uri`, the callback returns HTTP 400 without storing an authorization code and still restores the user's original Grafana browser session.
    - During a rolling upgrade, replicas on the old and new versions briefly answer discovery and `client_id` checks differently.
 

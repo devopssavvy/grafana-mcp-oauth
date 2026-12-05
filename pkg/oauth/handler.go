@@ -283,7 +283,7 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid_client: client_id is required", http.StatusBadRequest)
 		return
 	case err != nil:
-		h.cfg.Logger.Warn("Login rejected: unrecognized client_id", "client_id", clientID, "remote_addr", clientIP)
+		h.cfg.Logger.Warn("Login rejected: unrecognized client_id", "client_id", boundedLogValue(clientID), "remote_addr", clientIP)
 		http.Error(w, "invalid_client: client_id is not recognized by this authorization server", http.StatusBadRequest)
 		return
 	}
@@ -291,21 +291,21 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	if kind == clientKindRegistry {
 		// Registry clients may only use their own registered redirect_uris
 		if !regClient.AllowsRedirectURI(redirectURI) {
-			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", clientID, "redirect_uri", redirectURI)
+			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", boundedLogValue(clientID), "redirect_uri", boundedLogValue(redirectURI))
 			http.Error(w, "Invalid redirect_uri: not registered for this client_id", http.StatusBadRequest)
 			return
 		}
 	} else {
 		// CIMD and unverified clients are limited to loopback redirects (RFC 8252 Section 7.3)
 		if !clients.IsLoopbackRedirectURI(redirectURI) {
-			h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", redirectURI)
+			h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", boundedLogValue(redirectURI))
 			http.Error(w, "Invalid redirect_uri: only local loopback URLs (http://localhost or http://127.0.0.1) without fragments are permitted", http.StatusBadRequest)
 			return
 		}
 		// CIMD per draft-ietf-oauth-client-id-metadata-document: the document must authorize the redirect_uri
 		if kind == clientKindCIMD {
 			if err := h.validateCIMD(r.Context(), clientID, redirectURI); err != nil {
-				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", clientID, "error", err)
+				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", boundedLogValue(clientID), "error", boundedLogValue(err.Error()))
 				http.Error(w, "invalid_client: client metadata document could not be fetched or verified", http.StatusBadRequest)
 				return
 			}
@@ -551,10 +551,18 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		redirectTarget, err := url.Parse(req.RedirectURI)
 		if err != nil || !h.redirectAllowed(req.ClientID, req.RedirectURI) {
 			h.cfg.Logger.Warn("Callback rejected: redirect_uri is no longer allowed for this client",
-				"client_id", req.ClientID,
-				"redirect_uri", req.RedirectURI,
+				"client_id", boundedLogValue(req.ClientID),
+				"redirect_uri", boundedLogValue(req.RedirectURI),
 			)
-			h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo)
+			// The dedicated Grafana session minted for this login is now held by nobody once the
+			// original browser cookie is back in place, so log it out upstream (best effort). When the
+			// original session was not restored, the browser keeps the new session as its only Grafana
+			// login and it must stay alive.
+			if h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo) && h.cfg.GrafanaURL != "" {
+				if err := RevokeGrafanaSession(r.Context(), h.cfg.GrafanaURL, grafanaSession, h.cfg.HTTPClient); err != nil {
+					h.cfg.Logger.Warn("Failed to log out dedicated Grafana session after rejected callback", "error", err, "username", userInfo.Login)
+				}
+			}
 			http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
 			return
 		}
@@ -961,11 +969,12 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// When client verification is required, client_id is mandatory for all revocation requests
-	if h.clientVerificationRequired() && reqClientID == "" {
-		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
-		return
-	}
+	// When client verification is required, client_id is mandatory for revoking any token that is
+	// bound to a client. The check is deferred until after the session lookup so that tokens bound to
+	// an empty client_id (issued while unverified clients were enabled) stay revocable; unknown tokens
+	// and bound tokens still receive the same invalid_client response as before, so the lookup adds no
+	// new existence signal for callers that omit client_id.
+	missingRequiredClientID := h.clientVerificationRequired() && reqClientID == ""
 	// Revocation is purely subtractive and the token itself proves possession, so a client_id that is
 	// no longer admissible (removed from the registry or its protocol disabled) may still revoke the
 	// tokens bound to it. The constant-time binding check against the session's client_id below
@@ -1013,6 +1022,10 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 
 	// RFC 7009 Section 2.2: If the token is invalid or already revoked, respond with 200 OK
 	if session == nil {
+		if missingRequiredClientID {
+			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
+			return
+		}
 		h.cfg.Logger.Debug("Revocation requested for already expired or nonexistent token")
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -1022,17 +1035,14 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify client_id binding if session was bound to a client
-	if h.clientVerificationRequired() || session.ClientID != "" {
+	// Verify the client_id binding when the session is bound to a client. A session bound to an empty
+	// client_id has nothing to compare against, so holding the token is sufficient to revoke it
+	// (RFC 7009 Section 2.1 for public clients), whatever client_id the request carries.
+	if session.ClientID != "" {
 		if reqClientID == "" {
 			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 			return
 		}
-		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(session.ClientID)) != 1 {
-			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
-			return
-		}
-	} else if reqClientID != "" {
 		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(session.ClientID)) != 1 {
 			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 			return
@@ -1179,24 +1189,25 @@ func isValidGrafanaExpiry(s string) bool {
 }
 
 // restoreOriginalBrowserSession restores the original web session cookie to the browser if a distinct,
-// valid session existed prior to MCP login and belongs to the exact same authenticated user.
-func (h *Handler) restoreOriginalBrowserSession(w http.ResponseWriter, r *http.Request, req *store.PendingAuthRequest, currentSession string, userInfo *store.GrafanaUser) {
+// valid session existed prior to MCP login and belongs to the exact same authenticated user. It reports
+// whether the original cookie was written, which implies currentSession differs from the original.
+func (h *Handler) restoreOriginalBrowserSession(w http.ResponseWriter, r *http.Request, req *store.PendingAuthRequest, currentSession string, userInfo *store.GrafanaUser) bool {
 	if req.OriginalBrowserSession == "" || req.OriginalBrowserSession == currentSession || userInfo == nil {
-		return
+		return false
 	}
 
 	// Verify that the original browser session is still valid in Grafana and belongs to the exact same user identity
 	origUser, err := h.fetchGrafanaUser(r.Context(), req.OriginalBrowserSession)
 	if err != nil || origUser == nil {
 		h.cfg.Logger.Debug("Original browser session is expired or invalid; skipping restoration", "error", err)
-		return
+		return false
 	}
 	if origUser.ID != userInfo.ID {
 		h.cfg.Logger.Warn("Original browser session user mismatch; skipping restoration to prevent identity confusion",
 			"original_user_id", origUser.ID,
 			"authenticated_user_id", userInfo.ID,
 		)
-		return
+		return false
 	}
 
 	var maxAge int
@@ -1208,7 +1219,7 @@ func (h *Handler) restoreOriginalBrowserSession(w http.ResponseWriter, r *http.R
 			remaining := int(exp - time.Now().Unix())
 			if remaining <= 0 {
 				h.cfg.Logger.Debug("Original browser session has expired; skipping restoration", "expiry", exp)
-				return
+				return false
 			}
 			maxAge = remaining
 		}
@@ -1237,6 +1248,7 @@ func (h *Handler) restoreOriginalBrowserSession(w http.ResponseWriter, r *http.R
 	}
 	http.SetCookie(w, sessCookie)
 	h.cfg.Logger.Info("Restored original web session cookie to browser", "username", userInfo.Login)
+	return true
 }
 
 // Close gracefully releases handler resources including background rate limiter tickers.

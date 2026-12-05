@@ -77,7 +77,7 @@ func (h *Handler) rejectInadmissibleClient(w http.ResponseWriter, clientID strin
 	case errors.Is(err, errMissingClientID):
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 	default:
-		h.cfg.Logger.Warn("Rejected request from unrecognized client_id", "client_id", clientID)
+		h.cfg.Logger.Warn("Rejected request from unrecognized client_id", "client_id", boundedLogValue(clientID))
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", errUnknownClient.Error())
 	}
 	return true
