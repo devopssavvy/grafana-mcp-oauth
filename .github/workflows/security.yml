@@ -60,7 +60,9 @@ jobs:
 
       - name: Run Gosec Security Scanner
         run: |
-          docker run --rm -v "${{ github.workspace }}:/workspace" -w /workspace \
+          # The image pins its own Go and GOTOOLCHAIN=local; allow it to switch to the
+          # toolchain go.mod requires so packages load instead of failing the scan.
+          docker run --rm -e GOTOOLCHAIN=auto -v "${{ github.workspace }}:/workspace" -w /workspace \
             ghcr.io/securego/gosec:sha256-7bcf1edbab3e80d8006a28d53e7031a9c9775be8eec30679e4adc1f51d272121 \
             -severity medium -exclude-dir=cmd/demo-runner -fmt sarif -out /workspace/gosec-results.sarif -stdout -verbose=text ./...
 
