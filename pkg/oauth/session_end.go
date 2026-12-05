@@ -63,8 +63,10 @@ func EndSession(ctx context.Context, st store.SessionStore, accessToken string, 
 
 	if ownsDedicatedGrafanaSession(grafanaURL, session) {
 		grafanaSession, username := session.GrafanaSession, session.Username
+		// Detach from the request's cancellation so the logout outlives the 401 response.
+		logoutBase := context.WithoutCancel(ctx)
 		go func() {
-			logoutCtx, cancel := context.WithTimeout(context.Background(), upstreamLogoutTimeout)
+			logoutCtx, cancel := context.WithTimeout(logoutBase, upstreamLogoutTimeout)
 			defer cancel()
 			if logoutErr := RevokeGrafanaSession(logoutCtx, grafanaURL, grafanaSession, client); logoutErr != nil {
 				logger.Warn("Failed to log out upstream Grafana session of ended MCP session", "error", logoutErr, "username", username)
