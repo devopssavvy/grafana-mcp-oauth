@@ -38,10 +38,13 @@ services:
       - TARGET_MCP_URL=http://mcp-grafana-1:8000
       - REDIS_ADDR=redis:6379
       - CIMD_ALLOW_INSECURE_HTTP=true
-      - CIMD_ENFORCEMENT=permissive
+      - OAUTH_CLIENT_PROTOCOLS=cimd,dcr,unverified
+      - OAUTH_CLIENTS_FILE=/etc/grafana-mcp-oauth/clients.yaml
       - FORCE_DEDICATED_SESSION=${FORCE_DEDICATED_SESSION:-true}
       - GRAFANA_ROTATION_INTERVAL=${GRAFANA_ROTATION_INTERVAL:-2s}
       - LOG_LEVEL=debug
+    volumes:
+      - ./clients.multi.yaml:/etc/grafana-mcp-oauth/clients.yaml:ro
     depends_on:
       - redis
       - mcp-grafana-1
@@ -80,10 +83,13 @@ services:
       - TARGET_MCP_URL=http://mcp-grafana-2:8000
       - REDIS_ADDR=redis:6379
       - CIMD_ALLOW_INSECURE_HTTP=true
-      - CIMD_ENFORCEMENT=permissive
+      - OAUTH_CLIENT_PROTOCOLS=cimd,dcr,unverified
+      - OAUTH_CLIENTS_FILE=/etc/grafana-mcp-oauth/clients.yaml
       - FORCE_DEDICATED_SESSION=${FORCE_DEDICATED_SESSION:-true}
       - GRAFANA_ROTATION_INTERVAL=${GRAFANA_ROTATION_INTERVAL:-2s}
       - LOG_LEVEL=debug
+    volumes:
+      - ./clients.multi.yaml:/etc/grafana-mcp-oauth/clients.yaml:ro
     depends_on:
       - redis
       - mcp-grafana-2

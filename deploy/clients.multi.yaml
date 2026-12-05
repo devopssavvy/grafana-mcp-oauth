@@ -1,0 +1,15 @@
+# Static OAuth client registry for the multi-replica e2e stack.
+# Mounted read-only into both proxies at /etc/grafana-mcp-oauth/clients.yaml
+# (OAUTH_CLIENTS_FILE). The implicit loopback client `grafana-mcp-cli` is always
+# present while `dcr` is enabled and does not need an entry here.
+clients:
+  # HTTPS web client: may only use its own registered redirect URI.
+  # The host is fake; the e2e test never follows the final redirect.
+  - client_id: e2e-web-app
+    client_name: E2E HTTPS Web Client
+    redirect_uris:
+      - https://app.e2e.example/oauth/callback
+  # No redirect_uris: loopback policy (any loopback host, port and path).
+  # Never returned by /mcp/auth/register; used only as a manually configured client_id.
+  - client_id: e2e-named-cli
+    client_name: E2E Named Loopback Client
