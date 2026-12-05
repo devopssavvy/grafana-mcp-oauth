@@ -1,0 +1,15 @@
+{{/* Static OAuth client registry served through DCR (mounted as OAUTH_CLIENTS_FILE) */}}
+{{- if .Values.oauthProxy.oauthClients }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "grafana-mcp.fullname" . }}-oauth-clients
+  namespace: {{ include "grafana-mcp.namespace" . }}
+  labels:
+    {{- include "grafana-mcp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: mcp-server
+data:
+  clients.yaml: |
+    clients:
+      {{- toYaml .Values.oauthProxy.oauthClients | nindent 6 }}
+{{- end }}

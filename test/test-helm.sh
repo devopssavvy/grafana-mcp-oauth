@@ -53,6 +53,41 @@ if echo "${HTTPROUTE_MATCHES}" | grep -E "^\s+value: /$"; then
   echo "Routing conflict: HTTPRoute default matches root / which conflicts with Grafana"; exit 1;
 fi
 
+echo "  [3e] Scenario E: OAuth Client Protocols & Static Client Registry"
+RENDERED_CLIENTS=$(helm template test-clients "${CHART_DIR}" \
+  --set 'oauthProxy.clientProtocols={cimd,dcr,unverified}' \
+  --set 'oauthProxy.oauthClients[0].client_id=web-agent' \
+  --set 'oauthProxy.oauthClients[0].redirect_uris[0]=https://agent.company.com/oauth/callback' \
+  --set 'oauthProxy.oauthClients[1].client_id=named-cli')
+
+for pattern in \
+  "kind: ConfigMap" \
+  "name: test-clients-grafana-mcp-oauth-clients" \
+  "clients.yaml: |" \
+  "client_id: web-agent" \
+  "https://agent.company.com/oauth/callback" \
+  "client_id: named-cli" \
+  "name: OAUTH_CLIENT_PROTOCOLS" \
+  'value: "cimd,dcr,unverified"' \
+  "name: OAUTH_CLIENTS_FILE" \
+  "mountPath: /etc/grafana-mcp-oauth" \
+  "checksum/oauth-clients:"; do
+  grep -qF -- "${pattern}" <<< "${RENDERED_CLIENTS}" || { echo "OAuth client registry: '${pattern}' not found in rendered manifest"; exit 1; }
+done
+
+RENDERED_DEFAULT=$(helm template test-default "${CHART_DIR}")
+grep -qF 'value: "cimd,dcr"' <<< "${RENDERED_DEFAULT}" || { echo "Default OAUTH_CLIENT_PROTOCOLS value cimd,dcr not found"; exit 1; }
+if grep -qE "OAUTH_CLIENTS_FILE|oauth-clients" <<< "${RENDERED_DEFAULT}"; then
+  echo "Default render must not contain OAUTH_CLIENTS_FILE or the oauth-clients ConfigMap"; exit 1;
+fi
+
+if helm template test-bad-protocol "${CHART_DIR}" --set 'oauthProxy.clientProtocols={cimd,bogus}' > /dev/null 2>&1; then
+  echo "Schema violation: unknown client protocol 'bogus' was accepted"; exit 1;
+fi
+if helm template test-bad-client "${CHART_DIR}" --set 'oauthProxy.oauthClients[0].client_name=no-id' > /dev/null 2>&1; then
+  echo "Schema violation: oauthClients entry without client_id was accepted"; exit 1;
+fi
+
 echo "=== 4. Ephemeral KinD Mock Cluster Deployment Test ==="
 if command -v kind >/dev/null 2>&1 && docker info >/dev/null 2>&1 && [ -e /dev/kmsg ]; then
   cleanup() {
@@ -80,7 +115,9 @@ if command -v kind >/dev/null 2>&1 && docker info >/dev/null 2>&1 && [ -e /dev/k
     --set image.tag="helm-test" \
     --set image.pullPolicy="Never" \
     --set oauthProxy.baseUrl="http://localhost:8080" \
-    --set grafana.url="http://grafana:3000"
+    --set grafana.url="http://grafana:3000" \
+    --set 'oauthProxy.oauthClients[0].client_id=kind-web-agent' \
+    --set 'oauthProxy.oauthClients[0].redirect_uris[0]=https://agent.example.com/oauth/callback'
 
   echo "  Waiting for deployment rollout (up to 120s)..."
   kubectl rollout status deployment/test-mcp-grafana-mcp --timeout=120s

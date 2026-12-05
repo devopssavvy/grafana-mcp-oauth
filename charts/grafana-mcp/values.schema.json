@@ -58,6 +58,30 @@
             "key": { "type": "string" }
           }
         },
+        "clientProtocols": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["cimd", "dcr", "unverified"]
+          }
+        },
+        "oauthClients": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["client_id"],
+            "properties": {
+              "client_id": { "type": "string", "minLength": 1 },
+              "client_name": { "type": "string" },
+              "redirect_uris": {
+                "type": "array",
+                "items": { "type": "string" }
+              }
+            }
+          }
+        },
         "extraEnv": { "type": "array" }
       }
     },

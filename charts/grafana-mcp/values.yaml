@@ -66,6 +66,29 @@ oauthProxy:
     name: ""
     key: "master-secret"
 
+  # -- OAuth client identification protocols accepted by the gateway, rendered as OAUTH_CLIENT_PROTOCOLS.
+  # Any of `cimd` (Client ID Metadata Documents), `dcr` (stateless RFC 7591 registration backed by
+  # `oauthClients`) and `unverified` (accept unknown or empty client IDs). Set to `[]` to omit the env var,
+  # which lets the binary default or a legacy CIMD_ENFORCEMENT entry in `extraEnv` apply.
+  # An OAUTH_CLIENT_PROTOCOLS entry in `extraEnv` overrides this value.
+  clientProtocols:
+    - cimd
+    - dcr
+
+  # -- Static OAuth client registry served through DCR (`/mcp/auth/register`), rendered to the
+  # ConfigMap `<fullname>-oauth-clients` and mounted as OAUTH_CLIENTS_FILE. Used only when `dcr` is enabled.
+  # Each entry has `client_id` (required), `client_name` and `redirect_uris` (optional). Entries without
+  # `redirect_uris` accept any loopback redirect. The `grafana-mcp-cli` loopback client is always implicit;
+  # an entry with that `client_id` replaces it. Changing this list rolls the pods (checksum annotation).
+  oauthClients: []
+  # oauthClients:
+  #   - client_id: web-agent
+  #     client_name: Web Agent
+  #     redirect_uris:
+  #       - https://agent.company.com/oauth/callback
+  #   - client_id: named-cli
+  #     client_name: Named CLI (loopback redirects)
+
   # -- Additional environment variables for the proxy container
   extraEnv: []
 

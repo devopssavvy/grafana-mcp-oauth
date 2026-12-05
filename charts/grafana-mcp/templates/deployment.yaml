@@ -35,6 +35,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
+        {{- if .Values.oauthProxy.oauthClients }}
+        checksum/oauth-clients: {{ include (print $.Template.BasePath "/oauth-clients-configmap.yaml") . | sha256sum }}
+        {{- end }}
         {{- with .Values.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -125,6 +128,14 @@ spec:
                   key: master-secret
                   {{- end }}
             {{- end }}
+            {{- with .Values.oauthProxy.clientProtocols }}
+            - name: OAUTH_CLIENT_PROTOCOLS
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- if .Values.oauthProxy.oauthClients }}
+            - name: OAUTH_CLIENTS_FILE
+              value: "/etc/grafana-mcp-oauth/clients.yaml"
+            {{- end }}
             {{- with .Values.oauthProxy.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -152,6 +163,11 @@ spec:
             {{- if .Values.redis.tls.enabled }}
             - name: redis-tls
               mountPath: /etc/redis/tls
+              readOnly: true
+            {{- end }}
+            {{- if .Values.oauthProxy.oauthClients }}
+            - name: oauth-clients
+              mountPath: /etc/grafana-mcp-oauth
               readOnly: true
             {{- end }}
             {{- with .Values.volumeMounts }}
@@ -239,6 +255,12 @@ spec:
         - name: redis-tls
           secret:
             secretName: {{ include "grafana-mcp.tlsSecretName" . }}
+            defaultMode: 0444
+        {{- end }}
+        {{- if .Values.oauthProxy.oauthClients }}
+        - name: oauth-clients
+          configMap:
+            name: {{ include "grafana-mcp.fullname" . }}-oauth-clients
             defaultMode: 0444
         {{- end }}
         {{- with .Values.volumes }}
