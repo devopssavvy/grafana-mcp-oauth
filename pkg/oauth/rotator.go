@@ -86,7 +86,8 @@ func RotateGrafanaSession(ctx context.Context, grafanaURL string, currentSession
 }
 
 // RevokeGrafanaSession calls Grafana's GET /logout endpoint with the existing session cookie,
-// explicitly destroying the session upstream in Grafana's database.
+// explicitly destroying the session upstream in Grafana's database. It returns an error for a
+// transport failure and for any response other than a 2xx or a 3xx redirect, naming the status.
 func RevokeGrafanaSession(ctx context.Context, grafanaURL string, currentSession string, client *http.Client) error {
 	if grafanaURL == "" {
 		return errors.New("grafanaURL must not be empty")
@@ -127,5 +128,11 @@ func RevokeGrafanaSession(ctx context.Context, grafanaURL string, currentSession
 		_ = resp.Body.Close()
 	}()
 
+	// Grafana answers a completed logout with a redirect (to /login, or to signout_redirect_url when
+	// one is configured); a 2xx is accepted as well. Any other status means Grafana did not confirm
+	// the logout, so the session may still be valid upstream and the caller must be told.
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return fmt.Errorf("grafana logout returned unexpected status %d", resp.StatusCode)
+	}
 	return nil
 }
