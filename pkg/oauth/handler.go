@@ -972,8 +972,8 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	// When client verification is required, client_id is mandatory for revoking any token that is
 	// bound to a client. The check is deferred until after the session lookup so that tokens bound to
 	// an empty client_id (issued while unverified clients were enabled) stay revocable; unknown tokens
-	// and bound tokens still receive the same invalid_client response as before, so the lookup adds no
-	// new existence signal for callers that omit client_id.
+	// and bound tokens still receive the same invalid_client response as before when client_id is
+	// omitted. Only a caller presenting a live unbound token observes success, and doing so revokes it.
 	missingRequiredClientID := h.clientVerificationRequired() && reqClientID == ""
 	// Revocation is purely subtractive and the token itself proves possession, so a client_id that is
 	// no longer admissible (removed from the registry or its protocol disabled) may still revoke the
