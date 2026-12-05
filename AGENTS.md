@@ -107,6 +107,9 @@ python3 test/test_multi_replica_e2e.py
 
 # 5. Run the stateless DCR, static registry and per-client redirect verification test
 python3 test/test_dcr_registration_e2e.py
+
+# 6. Run the client cut-off verification test (recreates only mcp-proxy-1/2 with a restricted policy, then restores the default)
+python3 test/test_client_cutoff_e2e.py
 ```
 The multi-replica stack runs with `OAUTH_CLIENT_PROTOCOLS=cimd,dcr,unverified` and mounts `deploy/clients.multi.yaml` as `OAUTH_CLIENTS_FILE`.
 Ensure that any new functionality is accompanied by comprehensive tests in the corresponding package.
