@@ -12,6 +12,9 @@ always restores the default policy in a finally block.
 The stack must run with FORCE_DEDICATED_SESSION=false (shared browser session). With the dedicated
 session mode the MCP login redirects to Grafana's generic_oauth SSO, which needs a working identity
 provider that the multi-replica stack does not provide, so the login chain cannot complete.
+Every session in this test is therefore a shared browser session, which the cut-off never logs out
+upstream. The asynchronous upstream logout of a dedicated Grafana session is covered by the unit
+tests in pkg/proxy and pkg/extauthz (against a mock Grafana), not by this e2e.
 
 Verifies:
 1. Default policy: MCP tool calls return 200 for e2e-named-cli (registry), claude-direct-agent
@@ -20,13 +23,14 @@ Verifies:
    error_description "client is no longer authorized"; a repeated request gets the ordinary 401
    without error_description because the session was deleted. grafana-mcp-cli stays 200.
 3. Proxy logs contain exactly one cut-off Warn line per cut-off client across the replicas, and
-   no "Failed to delete session" or "Failed to log out upstream Grafana session" line.
+   no "Failed to delete session" line.
 4. After the default policy is restored, the refresh tokens of the cut-off clients are rejected
    with invalid_grant, while the refresh token of a control client that was never presented in
    the restricted window still succeeds. This proves the cut-off deleted the linked refresh tokens.
 """
 
 import os
+import re
 import sys
 import json
 import time
@@ -70,7 +74,6 @@ CONTROL_REDIRECT_URI = "http://127.0.0.1:41304/callback"
 
 CUTOFF_MESSAGE = "Ended session of client no longer admissible"
 CUTOFF_DESCRIPTION = "client is no longer authorized"
-LOGOUT_SETTLE_SECONDS = 6  # the upstream logout runs asynchronously with a 5s timeout
 READY_STREAK = 6  # consecutive 200s through Envoy cover both round-robin replicas
 
 
@@ -97,6 +100,14 @@ def redact(value, keep=12):
     if not value:
         return "<empty>"
     return f"{value[:keep]}... (len={len(value)})"
+
+
+def client_id_attr(client_id):
+    """Match the exact client_id attribute as slog's TextHandler writes it: client_id=VALUE, or
+    client_id="VALUE" when the value needs quoting, followed by a space or the end of the line.
+    A prefix such as claude-direct-agent therefore never matches claude-direct-agent-refresh-control."""
+    value = re.escape(client_id)
+    return re.compile(rf'(?:^|\s)client_id=(?:{value}|"{value}")(?=\s|$)')
 
 
 def safe_json(resp):
@@ -441,9 +452,12 @@ def step_restricted_cutoff(tokens, restricted_since):
         assert_cutoff(mcp_post(access), f"{key} {client_id} repeated request", with_description=False)
     mcp_ok(tokens["C"]["access_token"], f"C {CLI_CLIENT_ID} under the restricted policy")
 
-    # Give the asynchronous upstream logout (5s timeout) time to finish before reading the logs.
-    time.sleep(LOGOUT_SETTLE_SECONDS)
     banner("Step 3b: proxy logs of the cut-off")
+    # Shared browser sessions are never logged out upstream, so there is no asynchronous logout to
+    # wait for. The dedicated-session upstream logout is covered by unit tests in pkg/proxy and
+    # pkg/extauthz, because this stack has no identity provider for dedicated logins.
+    print("Note: FORCE_DEDICATED_SESSION=false, so no upstream Grafana logout is expected here; the "
+          "dedicated-session upstream logout is covered by unit tests in pkg/proxy and pkg/extauthz.")
     ended_lines = []
     for name in PROXIES:
         lines = read_logs(name, restricted_since).splitlines()
@@ -452,14 +466,10 @@ def step_restricted_cutoff(tokens, restricted_since):
             print(f"{name}: {line}")
         if any("Failed to delete session" in line for line in lines):
             fail(f"{name}: found a 'Failed to delete session' line")
-        upstream_failures = [line for line in lines if "Failed to log out upstream Grafana session" in line]
-        if upstream_failures:
-            fail(f"{name}: upstream Grafana logout failed: {upstream_failures[0][:300]}")
-        print(f"{name}: {len(ended)} cut-off line(s), no 'Failed to delete session', "
-              f"no 'Failed to log out upstream Grafana session'")
+        print(f"{name}: {len(ended)} cut-off line(s), no 'Failed to delete session'")
         ended_lines.extend(ended)
     for key, client_id in (("A", NAMED_CLIENT_ID), ("B", OPAQUE_CLIENT_ID)):
-        matching = [line for line in ended_lines if f"client_id={client_id}" in line]
+        matching = [line for line in ended_lines if client_id_attr(client_id).search(line)]
         if len(matching) != 1:
             fail(f"expected exactly one '{CUTOFF_MESSAGE}' line for {client_id} across both replicas, "
                  f"found {len(matching)}")
