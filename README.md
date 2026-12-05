@@ -97,7 +97,7 @@ flowchart TD
 
 ## 2. Core Components
 
-### 2.1. Unified Gateway Binary & Image: `grafana-mcp-oauth` (Go 1.27.3)
+### 2.1. Unified Gateway Binary & Image: `grafana-mcp-oauth` (Go 1.27.4)
 Central service packaged into a **single, minimal Distroless image** (`gcr.io/distroless/static-debian12:nonroot`, <10MB) supporting **multi-architecture builds (`linux/amd64` and `linux/arm64`)** via Docker Buildx.
 
 It operates in 3 distinct modes, configurable via CLI flag `--mode` or environment variable `MODE`:

@@ -60,7 +60,9 @@ jobs:
 
       - name: Run Gosec Security Scanner
         run: |
-          docker run --rm -v "${{ github.workspace }}:/workspace" -w /workspace \
+          # The image pins its own Go and GOTOOLCHAIN=local; allow it to switch to the
+          # toolchain go.mod requires so packages load instead of failing the scan.
+          docker run --rm -e GOTOOLCHAIN=auto -v "${{ github.workspace }}:/workspace" -w /workspace \
             ghcr.io/securego/gosec:sha256-7bcf1edbab3e80d8006a28d53e7031a9c9775be8eec30679e4adc1f51d272121 \
             -severity medium -exclude-dir=cmd/demo-runner -fmt sarif -out /workspace/gosec-results.sarif -stdout -verbose=text ./...
 
@@ -72,7 +74,26 @@ jobs:
           sarif_file: gosec-results.sarif
           category: gosec
 
-  # 3. Trivy SCA: Software Composition Analysis for dependencies (go.mod)
+  # 3. Govulncheck: reachability-aware scan of Go modules and the Go standard library
+  govulncheck:
+    name: Go Vulnerability Check (govulncheck)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Go
+        uses: actions/setup-go@f111f3307d8850f501ac008e886eec1fd1932a34 # v5.3.0
+        with:
+          go-version-file: 'go.mod'
+          cache: true
+
+      # Built with the toolchain selected from go.mod, so the standard library
+      # that gets scanned is the one the binary is compiled with.
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.10.0 ./...
+
+  # 4. Trivy SCA: Software Composition Analysis for dependencies (go.mod)
   trivy-sca:
     name: Trivy SCA (Dependencies)
     runs-on: ubuntu-latest
@@ -100,7 +121,7 @@ jobs:
           sarif_file: trivy-sca-results.sarif
           category: trivy-sca
 
-  # 4. Trivy Image Scan: Container vulnerability scanning on built image
+  # 5. Trivy Image Scan: Container vulnerability scanning on built image
   trivy-image:
     name: Trivy Container Image Scan
     runs-on: ubuntu-latest
