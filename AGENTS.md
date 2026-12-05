@@ -23,13 +23,17 @@ This file provides architectural conventions, security invariants, and coding st
 - **Client-Derived Keys (RFC 5869)**: When `MCP_MASTER_SECRET` is unset, the gateway derives keys directly from the client's high-entropy Bearer token. Never degrade or hardcode static fallback secrets in production configurations.
 - **Single-Use Consumption**: Pending login states (`mcp:pending_auth:`) and authorization codes (`mcp:auth_code:`) must be consumed atomically using Redis Lua scripts (`GETDEL`) to eliminate race conditions and token replay attacks.
 
-### 2.2 Client ID Metadata Document (CIMD) & SSRF Defenses
+### 2.2 Client Identification (CIMD, Static Registry, DCR) & SSRF Defenses
 - **SSRF Prevention**: All outbound HTTP requests fetching client metadata must use `cimd.NewSSRFSafeClient()`. The custom dialer must:
   - Resolve DNS and inspect all candidate IPs against the blocked CIDR lists (RFC 1918 private subnets, loopback, cloud metadata `169.254.169.254`, carrier-grade NAT, and RFC 8215 local IPv4/IPv6 translation).
   - Dial the validated IP address directly (`safeAddr`) to prevent Time-of-Check to Time-of-Use (TOCTOU) DNS rebinding attacks.
   - Reject all HTTP redirects per draft-ietf-oauth-client-id-metadata-document Section 3.
   - Enforce standard HTTPS ports (`443`, `8443`) unless `CIMD_ALLOW_INSECURE_HTTP` is explicitly enabled for local testing.
-- **Strict Client ID Binding**: When `CIMD_ENFORCEMENT=required` or when a session is bound to a client ID, incoming `client_id` parameters on both `/mcp/auth/token` (authorization code grant) and refresh token grants must be verified using `subtle.ConstantTimeCompare` against the session client ID. Empty client IDs must be rejected with HTTP 400 (`invalid_client`) and mismatched client IDs must be rejected with HTTP 400 (`invalid_grant`).
+- **Strict Client ID Binding**: When client verification is required (`OAUTH_CLIENT_PROTOCOLS` without `unverified`) or when a session is bound to a client ID, incoming `client_id` parameters on both `/mcp/auth/token` (authorization code grant) and refresh token grants must be verified using `subtle.ConstantTimeCompare` against the session client ID. Empty client IDs must be rejected with HTTP 400 (`invalid_client`) and mismatched client IDs must be rejected with HTTP 400 (`invalid_grant`).
+- **Client Resolution**: `client_id` values are resolved by `classifyClient` in `pkg/oauth/client_policy.go`. Unknown or missing `client_id` values must be rejected with HTTP 400 (`invalid_client`) at login, token, refresh and revoke unless `unverified` is enabled, and on token, refresh and revoke the check must run before an authorization code or refresh token is consumed. The legacy `CIMD_ENFORCEMENT` is only an input mapped to a protocol set by `clients.ProtocolsFromCIMDEnforcement`; never add new checks keyed on it.
+- **Per-Client Redirects**: Registry clients may use only their declared `redirect_uris` (or the loopback policy when they declare none). CIMD and unverified clients stay limited to loopback redirects. Non-loopback `https` redirects must exist only through the operator registry. The login shortcut and the callback must re-check the stored original `redirect_uri` with `redirectAllowed` before redirecting.
+- **Stateless Registration**: `/mcp/auth/register` must stay stateless: it never persists registrations and never issues secrets (`token_endpoint_auth_method` is always `none`). The request body is capped at 16 KiB and the endpoint is rate limited through `mcp:ratelimit:login`.
+- **Fail-Fast Registry**: `clients.ParseRegistry` must reject invalid YAML, unknown keys, duplicate, empty, whitespace-containing or URL-shaped `client_id` values, and invalid redirect URIs, so server initialization fails instead of running with a partial registry.
 
 ### 2.3 Constant-Time Comparisons
 - Always use `crypto/subtle.ConstantTimeCompare` for:
@@ -58,6 +62,7 @@ This file provides architectural conventions, security invariants, and coding st
 ```
 pkg/
 ├── cimd/       # Client ID Metadata Document parser, SSRF-safe client, two-tier cache
+├── clients/    # OAuth protocol selection and static client registry (YAML)
 ├── config/     # Environment variable loading, parsing, and validation
 ├── crypto/     # HKDF-SHA3-512, XChaCha20-Poly1305 AEAD, and token generation
 ├── extauthz/   # Envoy external authorization gRPC and HTTP check services
@@ -99,5 +104,9 @@ python3 test/test_streamable_tool_calls_e2e.py
 
 # 4. Run the multi-replica HA and peer-forwarding verification test
 python3 test/test_multi_replica_e2e.py
+
+# 5. Run the stateless DCR, static registry and per-client redirect verification test
+python3 test/test_dcr_registration_e2e.py
 ```
+The multi-replica stack runs with `OAUTH_CLIENT_PROTOCOLS=cimd,dcr,unverified` and mounts `deploy/clients.multi.yaml` as `OAUTH_CLIENTS_FILE`.
 Ensure that any new functionality is accompanied by comprehensive tests in the corresponding package.
