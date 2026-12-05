@@ -17,6 +17,7 @@ import (
 	"google.golang.org/grpc/reflection"
 
 	"grafana-mcp-oauth/pkg/cimd"
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/config"
 	"grafana-mcp-oauth/pkg/extauthz"
 	"grafana-mcp-oauth/pkg/oauth"
@@ -89,6 +90,25 @@ func New(opts Options) (*Server, error) {
 		logger = slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: cfg.LogLevel}))
 	}
 
+	// 0. Resolve client protocols and load the static client registry (fail fast on an invalid file)
+	clientProtocols := cfg.ClientProtocols
+	if clientProtocols.IsZero() {
+		clientProtocols = clients.ProtocolsFromCIMDEnforcement(cfg.CIMDEnforcement)
+	}
+	var clientRegistry *clients.Registry
+	if clientProtocols.DCR {
+		reg, err := clients.LoadRegistry(cfg.OAuthClientsFile)
+		if err != nil {
+			return nil, fmt.Errorf("failed to load OAuth client registry: %w", err)
+		}
+		clientRegistry = reg
+		logger.Info("Loaded static OAuth client registry", "file", cfg.OAuthClientsFile, "clients", reg.Len())
+	} else if cfg.OAuthClientsFile != "" {
+		logger.Warn("OAUTH_CLIENTS_FILE is set but dcr is not enabled in OAUTH_CLIENT_PROTOCOLS; ignoring the file",
+			"file", cfg.OAuthClientsFile)
+	}
+	logger.Info("OAuth client protocols enabled", "protocols", clientProtocols.String())
+
 	// 1. Initialize Redis Client
 	tlsConfig, err := BuildRedisTLSConfig(cfg, logger)
 	if err != nil {
@@ -155,6 +175,8 @@ func New(opts Options) (*Server, error) {
 		RateLimitLoginRPM:     cfg.RateLimitLoginRPM,
 		RateLimitTokenRPM:     cfg.RateLimitTokenRPM,
 		CIMDEnforcement:       cfg.CIMDEnforcement,
+		ClientProtocols:       clientProtocols,
+		ClientRegistry:        clientRegistry,
 		CIMDAllowInsecureHTTP: cfg.CIMDAllowInsecureHTTP,
 		CIMDCacheTTL:          cfg.CIMDCacheTTL,
 		CIMDCache:             cimdCache,

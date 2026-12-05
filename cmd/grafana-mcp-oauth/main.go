@@ -24,18 +24,18 @@ var (
 func main() {
 	// Define command-line flags
 	var (
-		flagMode            = flag.String("mode", "", "Server mode: 'proxy' (default), 'extauthz', or 'all' [env: MODE]")
-		flagHost            = flag.String("http-host", "", "HTTP host/interface to listen on [env: HTTP_HOST or BIND_HOST]")
-		flagPort            = flag.String("port", "", "HTTP port to listen on [env: PORT or HTTP_PORT]")
-		flagGRPCHost        = flag.String("grpc-host", "", "gRPC host/interface to listen on [env: GRPC_HOST or BIND_HOST]")
-		flagGRPCPort        = flag.String("grpc-port", "", "gRPC port to listen on for Envoy ext_authz [env: GRPC_PORT]")
-		flagCookieSecure    = flag.String("cookie-secure", "", "Force Secure flag on cookies ('true' or 'false') [env: COOKIE_SECURE]")
-		flagCookiePath      = flag.String("cookie-path", "", "Cookie Path for Grafana session and redirect cookies (default '/') [env: COOKIE_PATH]")
-		flagTargetMCPURL    = flag.String("target-mcp-url", "", "Upstream stock MCP Server URL for proxying [env: TARGET_MCP_URL]")
-		flagCIMDEnforcement        = flag.String("cimd-enforcement", "", "CIMD enforcement mode: 'required' (default), 'permissive', or 'disabled' [env: CIMD_ENFORCEMENT]")
-		flagForceDedicatedSession  = flag.String("force-dedicated-session", "", "Enforce dedicated Grafana session creation and browser cookie restoration ('true' or 'false') [env: FORCE_DEDICATED_SESSION]")
-		flagTrustedProxies         = flag.String("trusted-proxies", "", "Comma-separated list of trusted proxy IPs/CIDRs for X-Forwarded-For [env: TRUSTED_PROXIES]")
-		flagVersion         = flag.Bool("version", false, "Print version and exit")
+		flagMode                  = flag.String("mode", "", "Server mode: 'proxy' (default), 'extauthz', or 'all' [env: MODE]")
+		flagHost                  = flag.String("http-host", "", "HTTP host/interface to listen on [env: HTTP_HOST or BIND_HOST]")
+		flagPort                  = flag.String("port", "", "HTTP port to listen on [env: PORT or HTTP_PORT]")
+		flagGRPCHost              = flag.String("grpc-host", "", "gRPC host/interface to listen on [env: GRPC_HOST or BIND_HOST]")
+		flagGRPCPort              = flag.String("grpc-port", "", "gRPC port to listen on for Envoy ext_authz [env: GRPC_PORT]")
+		flagCookieSecure          = flag.String("cookie-secure", "", "Force Secure flag on cookies ('true' or 'false') [env: COOKIE_SECURE]")
+		flagCookiePath            = flag.String("cookie-path", "", "Cookie Path for Grafana session and redirect cookies (default '/') [env: COOKIE_PATH]")
+		flagTargetMCPURL          = flag.String("target-mcp-url", "", "Upstream stock MCP Server URL for proxying [env: TARGET_MCP_URL]")
+		flagCIMDEnforcement       = flag.String("cimd-enforcement", "", "Deprecated: legacy CIMD enforcement mode 'required', 'permissive', or 'disabled', used only when OAUTH_CLIENT_PROTOCOLS is unset [env: CIMD_ENFORCEMENT]")
+		flagForceDedicatedSession = flag.String("force-dedicated-session", "", "Enforce dedicated Grafana session creation and browser cookie restoration ('true' or 'false') [env: FORCE_DEDICATED_SESSION]")
+		flagTrustedProxies        = flag.String("trusted-proxies", "", "Comma-separated list of trusted proxy IPs/CIDRs for X-Forwarded-For [env: TRUSTED_PROXIES]")
+		flagVersion               = flag.Bool("version", false, "Print version and exit")
 	)
 
 	flag.Usage = func() {
@@ -62,7 +62,9 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  REDIS_TLS_SERVER_NAME Override Server Name Indication (SNI)\n")
 		fmt.Fprintf(os.Stderr, "  REDIS_TLS_INSECURE_SKIP_VERIFY Skip Redis server cert verification (dev only)\n")
 		fmt.Fprintf(os.Stderr, "  MCP_MASTER_SECRET    32-byte encryption key for zero-knowledge session store\n")
-		fmt.Fprintf(os.Stderr, "  CIMD_ENFORCEMENT     CIMD enforcement mode: required (default), permissive, disabled\n")
+		fmt.Fprintf(os.Stderr, "  OAUTH_CLIENT_PROTOCOLS Comma-separated client protocols: cimd, dcr, unverified (default cimd,dcr)\n")
+		fmt.Fprintf(os.Stderr, "  OAUTH_CLIENTS_FILE   Path to the static OAuth client registry YAML (used only when dcr is enabled)\n")
+		fmt.Fprintf(os.Stderr, "  CIMD_ENFORCEMENT     Deprecated: required, permissive, disabled (used only when OAUTH_CLIENT_PROTOCOLS is unset)\n")
 		fmt.Fprintf(os.Stderr, "  CIMD_ALLOW_INSECURE_HTTP Allow insecure HTTP and loopback for CIMD in dev (default false)\n")
 		fmt.Fprintf(os.Stderr, "  CIMD_CACHE_TTL       Cache TTL for CIMD metadata (default 1h)\n")
 		fmt.Fprintf(os.Stderr, "  COOKIE_PATH          Cookie path for Grafana session and redirect cookies (default /)\n")
@@ -123,6 +125,15 @@ func main() {
 	}
 	if *flagCIMDEnforcement != "" {
 		cfg.CIMDEnforcement = strings.ToLower(strings.TrimSpace(*flagCIMDEnforcement))
+		protocols, warning, err := config.ResolveClientProtocols(os.Getenv("OAUTH_CLIENT_PROTOCOLS"), *flagCIMDEnforcement)
+		if err != nil {
+			slog.Error("Invalid OAUTH_CLIENT_PROTOCOLS", "error", err)
+			os.Exit(1)
+		}
+		if warning != "" {
+			slog.Warn(warning)
+		}
+		cfg.ClientProtocols = protocols
 	}
 	if *flagForceDedicatedSession != "" {
 		if fds, err := strconv.ParseBool(*flagForceDedicatedSession); err == nil {
@@ -150,6 +161,8 @@ func main() {
 		"base_url", cfg.BaseURL,
 		"grafana_url", cfg.GrafanaURL,
 		"force_dedicated_session", cfg.ForceDedicatedSession,
+		"oauth_client_protocols", cfg.ClientProtocols.String(),
+		"oauth_clients_file", cfg.OAuthClientsFile,
 		"redis_addr", cfg.RedisAddr,
 		"redis_tls_enabled", cfg.RedisTLSEnabled,
 		"redis_mtls_enabled", (cfg.RedisCertPath != "" && cfg.RedisKeyPath != ""),

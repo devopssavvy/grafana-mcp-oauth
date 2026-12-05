@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"grafana-mcp-oauth/pkg/cimd"
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/crypto"
 	"grafana-mcp-oauth/pkg/store"
 
@@ -43,7 +44,9 @@ type Config struct {
 	RateLimitTokenRPM     int                   // Max requests per minute per IP for /mcp/auth/token (default: 120)
 	TrustedProxies        []*net.IPNet          // Parsed CIDRs/IPs allowed to supply X-Forwarded-For headers
 	RedisClient           redis.UniversalClient // Redis client for distributed rate limiting
-	CIMDEnforcement       string                // "required", "permissive", "disabled" (default: "required")
+	CIMDEnforcement       string                // Deprecated legacy input, mapped to ClientProtocols only when ClientProtocols is zero
+	ClientProtocols       clients.Protocols     // Enabled client protocols (cimd, dcr, unverified)
+	ClientRegistry        *clients.Registry     // Static client registry backing DCR (defaults to the implicit CLI client)
 	CIMDAllowInsecureHTTP bool                  // Allow http:// and loopback IPs for testing/dev
 	CIMDCacheTTL          time.Duration         // Cache TTL for CIMD metadata
 	CIMDCache             cimd.Cache            // Custom or distributed CIMD cache (optional)
@@ -128,16 +131,15 @@ func NewHandler(cfg Config, s store.SessionStore) *Handler {
 		tokenRPM = 120
 	}
 
-	if cfg.CIMDEnforcement == "" {
-		cfg.CIMDEnforcement = "required"
+	if cfg.ClientProtocols.IsZero() {
+		cfg.ClientProtocols = clients.ProtocolsFromCIMDEnforcement(cfg.CIMDEnforcement)
 	}
-	cfg.CIMDEnforcement = strings.ToLower(strings.TrimSpace(cfg.CIMDEnforcement))
-	if cfg.CIMDEnforcement != "permissive" && cfg.CIMDEnforcement != "disabled" {
-		cfg.CIMDEnforcement = "required"
+	if cfg.ClientProtocols.DCR && cfg.ClientRegistry == nil {
+		cfg.ClientRegistry = clients.DefaultRegistry()
 	}
 
 	cimdFetcher := cfg.CIMDFetcher
-	if cimdFetcher == nil && cfg.CIMDEnforcement != "disabled" {
+	if cimdFetcher == nil && cfg.ClientProtocols.CIMD {
 		cimdFetcher = cimd.NewFetcher(cimd.FetcherConfig{
 			AllowInsecureHTTP: cfg.CIMDAllowInsecureHTTP,
 			DefaultTTL:        cfg.CIMDCacheTTL,
@@ -194,6 +196,10 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("/mcp/auth/token", wrap(h.HandleToken))
 	mux.HandleFunc("/mcp/auth/revoke", wrap(h.HandleRevoke))
 	mux.HandleFunc("GET /mcp/auth/health", wrap(h.HandleHealth))
+	if h.cfg.ClientProtocols.DCR {
+		// RFC 7591 Dynamic Client Registration (stateless facade over the static client registry)
+		mux.HandleFunc("/mcp/auth/register", wrap(h.HandleRegister))
+	}
 }
 
 // HandleProtectedResourceMetadata serves RFC 9728 OAuth 2.0 Protected Resource Metadata for MCP clients.
@@ -222,12 +228,15 @@ func (h *Handler) HandleAuthorizationServerMetadata(w http.ResponseWriter, r *ht
 		"response_types_supported":                   []string{"code"},
 		"grant_types_supported":                      []string{"authorization_code", "refresh_token"},
 		"code_challenge_methods_supported":           []string{"S256"},
-		"token_endpoint_auth_methods_supported":      []string{"none", "client_secret_post"},
-		"revocation_endpoint_auth_methods_supported": []string{"none", "client_secret_post"},
+		"token_endpoint_auth_methods_supported":      []string{"none"},
+		"revocation_endpoint_auth_methods_supported": []string{"none"},
 		"scopes_supported":                           []string{"mcp"},
 	}
-	if h.cfg.CIMDEnforcement != "disabled" {
+	if h.cfg.ClientProtocols.CIMD {
 		meta["client_id_metadata_document_supported"] = true
+	}
+	if h.cfg.ClientProtocols.DCR {
+		meta["registration_endpoint"] = fmt.Sprintf("%s/mcp/auth/register", h.cfg.BaseURL)
 	}
 	_ = json.NewEncoder(w).Encode(meta)
 }
@@ -260,40 +269,47 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate redirect_uri: required for authorization code flow & must be loopback (RFC 8252 Section 7.3)
+	// redirect_uri is required for the authorization code flow
 	if redirectURI == "" {
 		http.Error(w, "invalid_request: redirect_uri is required for authorization code flow", http.StatusBadRequest)
 		return
 	}
-	if !isAllowedRedirectURI(redirectURI) {
-		h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", redirectURI)
-		http.Error(w, "Invalid redirect_uri: only local loopback URLs (http://localhost or http://127.0.0.1) without fragments are permitted", http.StatusBadRequest)
+
+	// Resolve the client under the enabled protocols (CIMD, static registry, unverified)
+	kind, regClient, err := h.classifyClient(clientID)
+	switch {
+	case errors.Is(err, errMissingClientID):
+		h.cfg.Logger.Warn("Login rejected: missing client_id (client verification is required)", "remote_addr", clientIP)
+		http.Error(w, "invalid_client: client_id is required", http.StatusBadRequest)
+		return
+	case err != nil:
+		h.cfg.Logger.Warn("Login rejected: unrecognized client_id", "client_id", clientID, "remote_addr", clientIP)
+		http.Error(w, "invalid_client: client_id is not recognized by this authorization server", http.StatusBadRequest)
 		return
 	}
 
-	// CIMD (Client ID Metadata Document) Enforcement per draft-ietf-oauth-client-id-metadata-document
-	switch h.cfg.CIMDEnforcement {
-	case "required":
-		if clientID == "" {
-			h.cfg.Logger.Warn("Login rejected: missing client_id (CIMD enforcement is required)", "remote_addr", clientIP)
-			http.Error(w, "invalid_client: client_id is required and must be a valid Client ID Metadata Document URL", http.StatusBadRequest)
+	if kind == clientKindRegistry {
+		// Registry clients may only use their own registered redirect_uris
+		if !regClient.AllowsRedirectURI(redirectURI) {
+			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", clientID, "redirect_uri", redirectURI)
+			http.Error(w, "Invalid redirect_uri: not registered for this client_id", http.StatusBadRequest)
 			return
 		}
-		if err := h.validateCIMD(r.Context(), clientID, redirectURI); err != nil {
-			h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", clientID, "error", err)
-			http.Error(w, "invalid_client: client metadata document could not be fetched or verified", http.StatusBadRequest)
+	} else {
+		// CIMD and unverified clients are limited to loopback redirects (RFC 8252 Section 7.3)
+		if !clients.IsLoopbackRedirectURI(redirectURI) {
+			h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", redirectURI)
+			http.Error(w, "Invalid redirect_uri: only local loopback URLs (http://localhost or http://127.0.0.1) without fragments are permitted", http.StatusBadRequest)
 			return
 		}
-	case "permissive":
-		if clientID != "" && isPossibleURL(clientID) {
+		// CIMD per draft-ietf-oauth-client-id-metadata-document: the document must authorize the redirect_uri
+		if kind == clientKindCIMD {
 			if err := h.validateCIMD(r.Context(), clientID, redirectURI); err != nil {
-				h.cfg.Logger.Warn("Login rejected in permissive mode: CIMD validation failed", "client_id", clientID, "error", err)
+				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", clientID, "error", err)
 				http.Error(w, "invalid_client: client metadata document could not be fetched or verified", http.StatusBadRequest)
 				return
 			}
 		}
-	case "disabled":
-		// No CIMD validation
 	}
 
 	// Check if the user already has an active, authenticated Grafana session.
@@ -354,8 +370,8 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 					"username", userInfo.Login,
 				)
 
-				if !isAllowedRedirectURI(redirectTarget.String()) {
-					http.Error(w, "invalid redirect target: must be local loopback", http.StatusBadRequest)
+				if !h.redirectAllowed(clientID, redirectURI) {
+					http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
 					return
 				}
 				w.Header().Set("Location", redirectTarget.String())
@@ -574,9 +590,9 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			"username", userInfo.Login,
 		)
 
-		// Validate redirectTarget host is strictly loopback (RFC 8252 Section 7.3)
-		if !isAllowedRedirectURI(redirectTarget.String()) {
-			http.Error(w, "invalid redirect target: must be local loopback", http.StatusBadRequest)
+		// Re-check the original redirect_uri against the client's redirect policy before redirecting
+		if !h.redirectAllowed(req.ClientID, req.RedirectURI) {
+			http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
 			return
 		}
 
@@ -657,6 +673,12 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		return
 	}
 
+	// Reject clients that cannot be resolved before consuming the single-use code
+	reqClientID := r.FormValue("client_id")
+	if h.rejectInadmissibleClient(w, reqClientID) {
+		return
+	}
+
 	// Atomically retrieve and delete authorization code from distributed store (enforces RFC 6749 single-use and eliminates race conditions)
 	authCtx, err := h.store.GetAndDeleteAuthCode(r.Context(), code)
 	if err != nil {
@@ -683,8 +705,7 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 	}
 
 	// Verify client_id in token request per OAuth 2.1 Section 4.1.3 and CIMD specification (AGENTS.md §2.2)
-	reqClientID := r.FormValue("client_id")
-	if h.cfg.CIMDEnforcement == "required" || authCtx.ClientID != "" {
+	if h.clientVerificationRequired() || authCtx.ClientID != "" {
 		if reqClientID == "" {
 			h.cfg.Logger.Warn("Token exchange rejected: missing client_id parameter", "expected", authCtx.ClientID)
 			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
@@ -788,8 +809,12 @@ func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	}
 
 	reqClientID := r.FormValue("client_id")
-	if h.cfg.CIMDEnforcement == "required" && reqClientID == "" {
+	if h.clientVerificationRequired() && reqClientID == "" {
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
+		return
+	}
+	// Reject unresolvable clients before the refresh token is consumed
+	if h.rejectInadmissibleClient(w, reqClientID) {
 		return
 	}
 
@@ -801,7 +826,7 @@ func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	}
 
 	// Verify client_id binding per OAuth 2.1 Section 4.3.2 and CIMD specification
-	if h.cfg.CIMDEnforcement == "required" || session.ClientID != "" {
+	if h.clientVerificationRequired() || session.ClientID != "" {
 		if reqClientID == "" {
 			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 			return
@@ -937,9 +962,12 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// In required CIMD mode, client_id parameter is strictly mandatory for all revocation requests
-	if h.cfg.CIMDEnforcement == "required" && reqClientID == "" {
+	// When client verification is required, client_id is mandatory for all revocation requests
+	if h.clientVerificationRequired() && reqClientID == "" {
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
+		return
+	}
+	if h.rejectInadmissibleClient(w, reqClientID) {
 		return
 	}
 
@@ -995,7 +1023,7 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Verify client_id binding if session was bound to a client
-	if h.cfg.CIMDEnforcement == "required" || session.ClientID != "" {
+	if h.clientVerificationRequired() || session.ClientID != "" {
 		if reqClientID == "" {
 			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 			return
@@ -1109,37 +1137,6 @@ func verifyPKCE(verifier, challenge, method string) bool {
 	h := sha256.Sum256([]byte(verifier))
 	computed := base64.RawURLEncoding.EncodeToString(h[:])
 	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
-}
-
-// isAllowedRedirectURI restricts redirect_uri to loopback HTTP/HTTPS interfaces per RFC 8252 and RFC 6749.
-func isAllowedRedirectURI(rawURL string) bool {
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return false
-	}
-
-	// Scheme must be http or https
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return false
-	}
-
-	// URI Fragments are strictly forbidden per RFC 6749 Section 3.1.2
-	if u.Fragment != "" {
-		return false
-	}
-
-	hostname := u.Hostname()
-	if hostname == "localhost" || hostname == "127.0.0.1" || hostname == "::1" {
-		return true
-	}
-
-	// Check if hostname is an explicit loopback IP
-	ip := net.ParseIP(hostname)
-	if ip != nil && ip.IsLoopback() {
-		return true
-	}
-
-	return false
 }
 
 func sendTokenError(w http.ResponseWriter, status int, errCode, errDesc string) {

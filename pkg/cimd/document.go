@@ -67,7 +67,7 @@ func ValidateRedirectURI(doc *Document, requestedURI string) bool {
 	}
 
 	reqHost := reqU.Hostname()
-	reqIsLoopback := isLoopbackHost(reqHost)
+	reqIsLoopback := IsLoopbackHost(reqHost)
 
 	for _, allowed := range doc.RedirectURIs {
 		// Exact string match check
@@ -80,7 +80,7 @@ func ValidateRedirectURI(doc *Document, requestedURI string) bool {
 			if err != nil || !allowU.IsAbs() {
 				continue
 			}
-			if isLoopbackHost(allowU.Hostname()) {
+			if IsLoopbackHost(allowU.Hostname()) {
 				// RFC 8252 Section 7.3: Scheme, host, and path must match; only port can vary
 				if strings.EqualFold(allowU.Scheme, reqU.Scheme) &&
 					strings.EqualFold(allowU.Hostname(), reqU.Hostname()) &&
@@ -94,7 +94,8 @@ func ValidateRedirectURI(doc *Document, requestedURI string) bool {
 	return false
 }
 
-func isLoopbackHost(host string) bool {
+// IsLoopbackHost reports whether host is localhost or a loopback IP literal (RFC 8252 Section 7.3).
+func IsLoopbackHost(host string) bool {
 	if strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
 		return true
 	}
