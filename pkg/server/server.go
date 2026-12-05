@@ -202,7 +202,13 @@ func New(opts Options) (*Server, error) {
 
 	// In extauthz or all mode: setup ExtAuthz HTTP check and gRPC server
 	if mode == ModeExtAuthz || mode == ModeAll {
-		extAuthServer := extauthz.NewServer(sessionStore, cfg.BaseURL, logger)
+		extAuthServer := extauthz.NewServer(sessionStore, extauthz.Options{
+			BaseURL:         cfg.BaseURL,
+			Logger:          logger,
+			ClientProtocols: clientProtocols,
+			ClientRegistry:  clientRegistry,
+			GrafanaURL:      cfg.GrafanaURL,
+		})
 
 		// HTTP Check endpoint for internal ingress/reverse proxies (NGINX auth_request, Traefik ForwardAuth)
 		// Note: Not exposed under public /mcp/auth/ to prevent external credential oracle attacks
@@ -225,6 +231,8 @@ func New(opts Options) (*Server, error) {
 			RotationInterval: cfg.GrafanaRotationInterval,
 			SessionTTL:       cfg.SessionTTL,
 			Logger:           logger,
+			ClientProtocols:  clientProtocols,
+			ClientRegistry:   clientRegistry,
 		}, sessionStore)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize reverse proxy: %w", err)

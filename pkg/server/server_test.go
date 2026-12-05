@@ -19,6 +19,7 @@ import (
 	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/config"
 	"grafana-mcp-oauth/pkg/server"
+	"grafana-mcp-oauth/pkg/store"
 )
 
 func testHTTPClient() *http.Client {
@@ -457,4 +458,104 @@ func TestServer_DCRWithClientsFileServesRegistration(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
 	assert.Contains(t, string(body), `"client_id":"web-app"`)
 	assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+}
+
+// TestServer_EndsInadmissibleClientSession proves that server.New hands the resolved client policy
+// (protocols and registry) to every request path it builds: a session whose client_id the policy does
+// not admit must be ended by the proxy (/mcp) and by ext_authz (/extauthz/check), while a session of a
+// registered client must pass the same check.
+func TestServer_EndsInadmissibleClientSession(t *testing.T) {
+	const challengeFragment = `error="invalid_token", error_description="client is no longer authorized"`
+	masterSecret := []byte("01234567890123456789012345678901")
+	registry := "clients:\n  - client_id: web-app\n    redirect_uris: [\"https://app.example.com/cb\"]\n"
+
+	cases := []struct {
+		mode  string
+		paths []string
+	}{
+		{server.ModeProxy, []string{"/mcp"}},
+		{server.ModeExtAuthz, []string{"/extauthz/check"}},
+		{server.ModeAll, []string{"/mcp", "/extauthz/check"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.mode, func(t *testing.T) {
+			_, rdb := setupTestRedis(t)
+
+			httpLn, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			cfg := &config.AppConfig{
+				Mode:         tc.mode,
+				BaseURL:      "http://" + httpLn.Addr().String(),
+				TargetMCPURL: "http://127.0.0.1:9999",
+				MasterSecret: masterSecret,
+				SessionTTL:   time.Hour,
+				RefreshTTL:   24 * time.Hour,
+				// Without unverified, a non-URL client_id is admissible only through the registry.
+				ClientProtocols:  clients.Protocols{CIMD: true, DCR: true},
+				OAuthClientsFile: writeClientsFile(t, registry),
+			}
+			srv, err := server.New(server.Options{
+				Config:       cfg,
+				HTTPListener: httpLn,
+				GRPCListener: grpcLn,
+				RedisClient:  rdb,
+			})
+			require.NoError(t, err)
+			_, err = srv.Start()
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+			})
+
+			st, err := store.NewRedisSessionStore(rdb, masterSecret)
+			require.NoError(t, err)
+
+			// send seeds a session for clientID and presents its token at path.
+			send := func(t *testing.T, path, clientID string) (string, *http.Response) {
+				t.Helper()
+				token := "tok-" + clientID + strings.ReplaceAll(path, "/", "-")
+				// A shared browser session is never logged out upstream, so no Grafana is needed.
+				require.NoError(t, st.SaveSession(context.Background(), token, &store.SessionData{
+					UserID:               "7",
+					Username:             "alice",
+					ClientID:             clientID,
+					GrafanaSession:       "gs-" + token,
+					AccessToken:          token,
+					CreatedAt:            time.Now(),
+					ExpiresAt:            time.Now().Add(time.Hour),
+					SharedBrowserSession: true,
+				}, time.Hour))
+
+				req, err := http.NewRequest(http.MethodPost, "http://"+srv.HTTPAddr()+path, strings.NewReader(`{}`))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+token)
+				resp, err := testHTTPClient().Do(req)
+				require.NoError(t, err)
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+				return token, resp
+			}
+
+			for _, path := range tc.paths {
+				t.Run(strings.TrimPrefix(path, "/"), func(t *testing.T) {
+					token, resp := send(t, path, "removed-app")
+					assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+					assert.Contains(t, resp.Header.Get("WWW-Authenticate"), challengeFragment)
+					_, err := st.GetSession(context.Background(), token)
+					assert.ErrorIs(t, err, store.ErrSessionNotFound, "inadmissible session must be deleted")
+
+					// The registered client is admitted (the proxy then fails upstream with 502).
+					token, resp = send(t, path, "web-app")
+					assert.NotEqual(t, http.StatusUnauthorized, resp.StatusCode)
+					_, err = st.GetSession(context.Background(), token)
+					assert.NoError(t, err, "admissible session must be kept")
+				})
+			}
+		})
+	}
 }

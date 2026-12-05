@@ -7,44 +7,11 @@ import (
 	"grafana-mcp-oauth/pkg/clients"
 )
 
-// clientKind identifies how a client_id is resolved under the enabled client protocols.
-type clientKind int
-
-const (
-	clientKindUnverified clientKind = iota
-	clientKindCIMD
-	clientKindRegistry
-)
-
-var (
-	errMissingClientID = errors.New("client_id is required")
-	errUnknownClient   = errors.New("client_id is not recognized by this authorization server")
-)
-
-// classifyClient resolves clientID against the enabled protocols without any network access:
-// an empty id is accepted only with unverified, a URL-shaped id goes to CIMD when enabled, an id
-// in the static registry goes to the registry when DCR is enabled, and any other id is accepted
-// only with unverified.
-func (h *Handler) classifyClient(clientID string) (clientKind, *clients.Client, error) {
-	p := h.cfg.ClientProtocols
-	if clientID == "" {
-		if p.Unverified {
-			return clientKindUnverified, nil, nil
-		}
-		return 0, nil, errMissingClientID
-	}
-	if p.CIMD && isPossibleURL(clientID) {
-		return clientKindCIMD, nil, nil
-	}
-	if p.DCR {
-		if c, ok := h.cfg.ClientRegistry.Lookup(clientID); ok {
-			return clientKindRegistry, c, nil
-		}
-	}
-	if p.Unverified {
-		return clientKindUnverified, nil, nil
-	}
-	return 0, nil, errUnknownClient
+// classifyClient resolves clientID under the configured protocols and static registry through the
+// shared clients.Classify policy, so the authorization endpoints and the request-path admission
+// checks in proxy and ext_authz never diverge.
+func (h *Handler) classifyClient(clientID string) (clients.Kind, *clients.Client, error) {
+	return clients.Classify(h.cfg.ClientProtocols, h.cfg.ClientRegistry, clientID)
 }
 
 // redirectAllowed is the static redirect policy re-checked before an authorization code is stored
@@ -56,7 +23,7 @@ func (h *Handler) redirectAllowed(clientID, redirectURI string) bool {
 	if err != nil {
 		return false
 	}
-	if kind == clientKindRegistry {
+	if kind == clients.KindRegistry {
 		return c.AllowsRedirectURI(redirectURI)
 	}
 	return clients.IsLoopbackRedirectURI(redirectURI)
@@ -74,11 +41,11 @@ func (h *Handler) rejectInadmissibleClient(w http.ResponseWriter, clientID strin
 	switch {
 	case err == nil:
 		return false
-	case errors.Is(err, errMissingClientID):
+	case errors.Is(err, clients.ErrMissingClientID):
 		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 	default:
-		h.cfg.Logger.Warn("Rejected request from unrecognized client_id", "client_id", boundedLogValue(clientID))
-		sendTokenError(w, http.StatusBadRequest, "invalid_client", errUnknownClient.Error())
+		h.cfg.Logger.Warn("Rejected request from unrecognized client_id", "client_id", BoundedLogValue(clientID))
+		sendTokenError(w, http.StatusBadRequest, "invalid_client", clients.ErrUnknownClient.Error())
 	}
 	return true
 }

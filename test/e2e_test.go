@@ -128,7 +128,7 @@ func TestE2E_FullSystemIntegration(t *testing.T) {
 		CIMDAllowInsecureHTTP: true,
 	}, sessionStore)
 
-	extAuthServer := extauthz.NewServer(sessionStore, "http://gateway.local:8080", nil)
+	extAuthServer := extauthz.NewServer(sessionStore, extauthz.Options{BaseURL: "http://gateway.local:8080"})
 
 	// 4. Upstream mcp-grafana simulation (with GRAFANA_FORWARD_HEADERS=Cookie and --base-path /mcp)
 	mockStockMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

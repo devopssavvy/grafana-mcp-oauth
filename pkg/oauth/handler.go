@@ -278,34 +278,34 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	// Resolve the client under the enabled protocols (CIMD, static registry, unverified)
 	kind, regClient, err := h.classifyClient(clientID)
 	switch {
-	case errors.Is(err, errMissingClientID):
+	case errors.Is(err, clients.ErrMissingClientID):
 		h.cfg.Logger.Warn("Login rejected: missing client_id (client verification is required)", "remote_addr", clientIP)
 		http.Error(w, "invalid_client: client_id is required", http.StatusBadRequest)
 		return
 	case err != nil:
-		h.cfg.Logger.Warn("Login rejected: unrecognized client_id", "client_id", boundedLogValue(clientID), "remote_addr", clientIP)
+		h.cfg.Logger.Warn("Login rejected: unrecognized client_id", "client_id", BoundedLogValue(clientID), "remote_addr", clientIP)
 		http.Error(w, "invalid_client: client_id is not recognized by this authorization server", http.StatusBadRequest)
 		return
 	}
 
-	if kind == clientKindRegistry {
+	if kind == clients.KindRegistry {
 		// Registry clients may only use their own registered redirect_uris
 		if !regClient.AllowsRedirectURI(redirectURI) {
-			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", boundedLogValue(clientID), "redirect_uri", boundedLogValue(redirectURI))
+			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", BoundedLogValue(clientID), "redirect_uri", BoundedLogValue(redirectURI))
 			http.Error(w, "Invalid redirect_uri: not registered for this client_id", http.StatusBadRequest)
 			return
 		}
 	} else {
 		// CIMD and unverified clients are limited to loopback redirects (RFC 8252 Section 7.3)
 		if !clients.IsLoopbackRedirectURI(redirectURI) {
-			h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", boundedLogValue(redirectURI))
+			h.cfg.Logger.Warn("Rejected login request with untrusted redirect_uri", "redirect_uri", BoundedLogValue(redirectURI))
 			http.Error(w, "Invalid redirect_uri: only local loopback URLs (http://localhost or http://127.0.0.1) without fragments are permitted", http.StatusBadRequest)
 			return
 		}
 		// CIMD per draft-ietf-oauth-client-id-metadata-document: the document must authorize the redirect_uri
-		if kind == clientKindCIMD {
+		if kind == clients.KindCIMD {
 			if err := h.validateCIMD(r.Context(), clientID, redirectURI); err != nil {
-				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", boundedLogValue(clientID), "error", boundedLogValue(err.Error()))
+				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", BoundedLogValue(clientID), "error", BoundedLogValue(err.Error()))
 				http.Error(w, "invalid_client: client metadata document could not be fetched or verified", http.StatusBadRequest)
 				return
 			}
@@ -551,8 +551,8 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 		redirectTarget, err := url.Parse(req.RedirectURI)
 		if err != nil || !h.redirectAllowed(req.ClientID, req.RedirectURI) {
 			h.cfg.Logger.Warn("Callback rejected: redirect_uri is no longer allowed for this client",
-				"client_id", boundedLogValue(req.ClientID),
-				"redirect_uri", boundedLogValue(req.RedirectURI),
+				"client_id", BoundedLogValue(req.ClientID),
+				"redirect_uri", BoundedLogValue(req.RedirectURI),
 			)
 			// The dedicated Grafana session minted for this login is now held by nobody once the
 			// original browser cookie is back in place, so log it out upstream (best effort). When the
@@ -1052,20 +1052,15 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	// Upstream Grafana Revocation: Call GET /logout with the dedicated session cookie.
 	// Only execute upstream Grafana logout if this was NOT a shared browser session,
 	// preventing accidental web UI logout when running with FORCE_DEDICATED_SESSION=false.
-	if session.GrafanaSession != "" && h.cfg.GrafanaURL != "" && !session.SharedBrowserSession {
-		if err := RevokeGrafanaSession(r.Context(), h.cfg.GrafanaURL, session.GrafanaSession, h.cfg.HTTPClient); err != nil {
-			h.cfg.Logger.Warn("Failed to execute upstream Grafana session logout during revocation", "error", err, "username", session.Username)
-		} else {
-			h.cfg.Logger.Info("Successfully revoked upstream Grafana session during client-side revocation", "username", session.Username)
-		}
+	if attempted, err := LogoutDedicatedGrafanaSession(r.Context(), h.cfg.GrafanaURL, session, h.cfg.HTTPClient); err != nil {
+		h.cfg.Logger.Warn("Failed to execute upstream Grafana session logout during revocation", "error", err, "username", session.Username)
+	} else if attempted {
+		h.cfg.Logger.Info("Successfully revoked upstream Grafana session during client-side revocation", "username", session.Username)
 	}
 
 	// Local & Distributed Redis Purging
 	if isAccessToken {
-		_ = h.store.DeleteSession(r.Context(), token)
-		if session.RefreshToken != "" {
-			_ = h.store.DeleteRefreshToken(r.Context(), session.RefreshToken)
-		}
+		_ = deleteAccessSession(r.Context(), h.store, token, session)
 	} else if isRefreshToken {
 		_ = h.store.DeleteRefreshToken(r.Context(), token)
 		if session.AccessToken != "" {
@@ -1273,10 +1268,6 @@ func (h *Handler) validateCIMD(ctx context.Context, clientID, redirectURI string
 		return fmt.Errorf("redirect_uri %q is not authorized in client metadata document", redirectURI)
 	}
 	return nil
-}
-
-func isPossibleURL(raw string) bool {
-	return strings.HasPrefix(raw, "https://") || strings.HasPrefix(raw, "http://")
 }
 
 func extractBearerToken(header string) string {

@@ -1,0 +1,12 @@
+---
+# Restricted static client registry for the client cut-off e2e test
+# (test/test_client_cutoff_e2e.py). It is NOT used by the default multi-replica stack.
+# The test mounts it through OAUTH_CLIENTS_FILE_HOST=./clients.multi.restricted.yaml while
+# OAUTH_CLIENT_PROTOCOLS=cimd,dcr, so e2e-named-cli is no longer admissible and its sessions
+# are ended by the proxies. The default deploy/clients.multi.yaml is restored afterwards.
+clients:
+  # Kept so the restricted window still has a registry client that stays admissible.
+  - client_id: e2e-web-app
+    client_name: E2E HTTPS Web Client
+    redirect_uris:
+      - https://app.e2e.example/oauth/callback

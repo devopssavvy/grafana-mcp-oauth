@@ -2387,7 +2387,3 @@ func TestHandleRevoke_SharedBrowserSession_DoesNotCallUpstreamLogout(t *testing.
 	// Upstream Grafana /logout must NOT be called for shared browser sessions
 	assert.False(t, logoutCalled.Load(), "Upstream /logout must not be invoked for shared browser sessions")
 }
-
-
-
-
