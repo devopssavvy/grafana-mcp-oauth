@@ -482,8 +482,8 @@ def step_restore_and_refresh(tokens):
     set_policy(DEFAULT_PROTOCOLS, DEFAULT_CLIENTS_FILE, "default")
     for key, client_id in (("A", NAMED_CLIENT_ID), ("B", OPAQUE_CLIENT_ID)):
         resp = refresh(client_id, tokens[key]["refresh_token"])
-        # The refresh error path of this gateway returns 401 for an unknown or consumed refresh token.
-        assert_error(resp, 401, "invalid_grant", f"Refresh of cut-off {key} {client_id}")
+        # An unknown or consumed refresh token is rejected with 400 invalid_grant (RFC 6749 Section 5.2).
+        assert_error(resp, 400, "invalid_grant", f"Refresh of cut-off {key} {client_id}")
     resp = refresh(CONTROL_CLIENT_ID, tokens["D"]["refresh_token"])
     control = require_tokens(resp, "Refresh of control D")
     passed("Control refresh token (never presented in the restricted window) was accepted")
