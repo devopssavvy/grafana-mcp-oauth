@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
@@ -149,6 +150,42 @@ func TestRevokeGrafanaSession_Success(t *testing.T) {
 	err := oauth.RevokeGrafanaSession(ctx, mockServer.URL, "sess_to_revoke_123", nil)
 	require.NoError(t, err)
 	assert.Equal(t, "sess_to_revoke_123", receivedCookie)
+}
+
+func TestRevokeGrafanaSession_ResponseStatus(t *testing.T) {
+	tests := []struct {
+		name    string
+		status  int
+		wantErr bool
+	}{
+		{name: "302 redirect to login", status: http.StatusFound},
+		{name: "303 redirect", status: http.StatusSeeOther},
+		{name: "200 ok", status: http.StatusOK},
+		{name: "204 no content", status: http.StatusNoContent},
+		{name: "401 unauthorized", status: http.StatusUnauthorized, wantErr: true},
+		{name: "404 not found", status: http.StatusNotFound, wantErr: true},
+		{name: "500 internal server error", status: http.StatusInternalServerError, wantErr: true},
+		{name: "503 service unavailable", status: http.StatusServiceUnavailable, wantErr: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mockServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tt.status >= 300 && tt.status < 400 {
+					w.Header().Set("Location", "/login")
+				}
+				w.WriteHeader(tt.status)
+			}))
+			defer mockServer.Close()
+
+			err := oauth.RevokeGrafanaSession(context.Background(), mockServer.URL, "sess_123", nil)
+			if !tt.wantErr {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), strconv.Itoa(tt.status), "the error must name the status code")
+		})
+	}
 }
 
 func TestRevokeGrafanaSession_EmptyArgs(t *testing.T) {
