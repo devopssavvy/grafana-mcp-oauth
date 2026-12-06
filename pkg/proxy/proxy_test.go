@@ -19,9 +19,10 @@ import (
 )
 
 type mockStore struct {
-	mu          sync.Mutex
-	sessions    map[string]*store.SessionData
-	mcpSessions map[string]string
+	mu              sync.Mutex
+	sessions        map[string]*store.SessionData
+	refreshSessions map[string]*store.SessionData
+	mcpSessions     map[string]string
 }
 
 func (m *mockStore) SaveSession(ctx context.Context, token string, s *store.SessionData, ttl time.Duration) error {
@@ -66,7 +67,7 @@ func (m *mockStore) UpdateGrafanaSession(ctx context.Context, token string, newG
 		m.sessions[token] = &cp
 		return nil
 	}
-	return fmt.Errorf("not found")
+	return store.ErrSessionNotFound
 }
 
 func (m *mockStore) SaveRefreshTokenSession(ctx context.Context, refreshToken string, session *store.SessionData, ttl time.Duration) error {
@@ -74,7 +75,14 @@ func (m *mockStore) SaveRefreshTokenSession(ctx context.Context, refreshToken st
 }
 
 func (m *mockStore) GetRefreshSession(ctx context.Context, refreshToken string) (*store.SessionData, error) {
-	return nil, store.ErrInvalidRefreshToken
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.refreshSessions[refreshToken]
+	if !ok {
+		return nil, store.ErrInvalidRefreshToken
+	}
+	cp := *s
+	return &cp, nil
 }
 
 func (m *mockStore) GetAndDeleteRefreshSession(ctx context.Context, refreshToken string) (*store.SessionData, error) {
@@ -90,6 +98,9 @@ func (m *mockStore) GetTokenByRefreshToken(ctx context.Context, refreshToken str
 }
 
 func (m *mockStore) DeleteRefreshToken(ctx context.Context, refreshToken string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.refreshSessions, refreshToken)
 	return nil
 }
 

@@ -31,6 +31,10 @@ const (
 	bearerTokenContextKey contextKey = "mcp_internal_auth"
 )
 
+// orphanedSessionLogoutTimeout bounds the refresh session check and the upstream logout of a
+// Grafana session minted by a rotation whose MCP session ended while the rotation was in flight.
+const orphanedSessionLogoutTimeout = 5 * time.Second
+
 var sessionIDRegex = regexp.MustCompile(`(?i)[?&]session_?id=([a-zA-Z0-9_\-\.]+)`)
 
 // RotateFunc defines the function signature for rotating a Grafana session token.
@@ -817,6 +821,10 @@ func (p *Proxy) triggerAsyncGrafanaRotation(token, currentSession, username stri
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
+		// latestSession is the session as stored when the rotation started; it stays nil when the
+		// store could not be read, and then no upstream logout is attempted for it.
+		var latestSession *store.SessionData
+
 		lockID, err := crypto.GenerateRandomToken("lock_", 16)
 		if err != nil {
 			lockID = fmt.Sprintf("lock_%d", time.Now().UnixNano())
@@ -835,7 +843,13 @@ func (p *Proxy) triggerAsyncGrafanaRotation(token, currentSession, username stri
 			}()
 
 			// Re-fetch latest session under distributed lock to prevent double-rotation race conditions
-			latestSession, err := p.store.GetSession(ctx, token)
+			latestSession, err = p.store.GetSession(ctx, token)
+			if errors.Is(err, store.ErrSessionNotFound) || errors.Is(err, store.ErrSessionExpired) {
+				// The session ended (revocation, client cut-off, expiry): never mint a new Grafana session for it.
+				p.activeSessions.Delete(token)
+				p.rotationCooldown.Delete(token)
+				return
+			}
 			if err == nil && latestSession != nil {
 				lastRotated := latestSession.LastRotatedAt
 				if lastRotated.IsZero() {
@@ -891,6 +905,12 @@ func (p *Proxy) triggerAsyncGrafanaRotation(token, currentSession, username stri
 
 		if p.store != nil {
 			if err := p.store.UpdateGrafanaSession(ctx, token, newSession, slidingTTL); err != nil {
+				if errors.Is(err, store.ErrSessionNotFound) || errors.Is(err, store.ErrSessionExpired) {
+					p.activeSessions.Delete(token)
+					p.rotationCooldown.Delete(token)
+					p.logoutOrphanedRotatedSession(latestSession, currentSession, newSession, username)
+					return
+				}
 				p.logger.Warn("Failed to persist rotated Grafana session cookie in store", "error", err, "username", username)
 				return
 			}
@@ -906,6 +926,38 @@ func (p *Proxy) triggerAsyncGrafanaRotation(token, currentSession, username stri
 			)
 		}
 	}()
+}
+
+// logoutOrphanedRotatedSession logs out upstream the Grafana session minted by a rotation whose
+// MCP session ended while the rotation was in flight, so the new cookie, stored nowhere, does not
+// stay valid in Grafana. Shared browser sessions are never logged out, and nothing is done when
+// the rotation kept the current cookie or when the session as stored before the rotation is unknown.
+// Nothing is done either while the session's refresh session may still exist: then the access
+// session only expired, and the refresh token still needs the same upstream Grafana session.
+func (p *Proxy) logoutOrphanedRotatedSession(session *store.SessionData, currentSession, newSession, username string) {
+	if session == nil || newSession == "" || newSession == currentSession {
+		p.logger.Info("Session ended while its Grafana session was rotating; rotation discarded", "username", username)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), orphanedSessionLogoutTimeout)
+	defer cancel()
+	if session.RefreshToken != "" {
+		if _, err := p.store.GetRefreshSession(ctx, session.RefreshToken); !errors.Is(err, store.ErrInvalidRefreshToken) {
+			p.logger.Info("Access session expired while its Grafana session was rotating; kept the Grafana session of its refresh token", "username", username)
+			return
+		}
+	}
+	orphaned := *session
+	orphaned.GrafanaSession = newSession
+	attempted, err := oauth.LogoutDedicatedGrafanaSession(ctx, p.grafanaURL, &orphaned, p.grafanaClient)
+	switch {
+	case err != nil:
+		p.logger.Warn("Failed to log out Grafana session rotated for an ended session", "error", err, "username", username)
+	case attempted:
+		p.logger.Info("Session ended while its Grafana session was rotating; logged out the rotated Grafana session", "username", username)
+	default:
+		p.logger.Info("Session ended while its shared Grafana session was rotating; rotation discarded", "username", username)
+	}
 }
 
 func (p *Proxy) send401(w http.ResponseWriter, challenge string, message string) {
