@@ -153,105 +153,181 @@ func (s *RedisSessionStore) Client() redis.UniversalClient {
 
 // SaveSession encrypts and stores the session in Redis under an HMAC-SHA3-512 hashed key.
 func (s *RedisSessionStore) SaveSession(ctx context.Context, token string, session *SessionData, ttl time.Duration) error {
-	redisKey := sessionKeyPrefix + crypto.HashTokenKey(token, s.masterSecret)
-
-	encKey, err := crypto.DeriveKeyHKDF(token, s.masterSecret, []byte(hkdfInfoSession))
+	encrypted, err := s.sealSession(token, session)
 	if err != nil {
-		return fmt.Errorf("failed to derive encryption key: %w", err)
+		return err
 	}
-
-	payload, err := json.Marshal(sessionToMap(session))
-	if err != nil {
-		return fmt.Errorf("failed to marshal session: %w", err)
-	}
-
-	encrypted, err := crypto.Encrypt(payload, encKey)
-	if err != nil {
-		return fmt.Errorf("failed to encrypt session: %w", err)
-	}
-
-	if err := s.client.Set(ctx, redisKey, encrypted, ttl).Err(); err != nil {
+	if err := s.client.Set(ctx, s.sessionKey(token), encrypted, ttl).Err(); err != nil {
 		return fmt.Errorf("redis set failed: %w", err)
 	}
-
 	return nil
 }
 
 // GetSession retrieves and decrypts the session from Redis.
 func (s *RedisSessionStore) GetSession(ctx context.Context, token string) (*SessionData, error) {
-	redisKey := sessionKeyPrefix + crypto.HashTokenKey(token, s.masterSecret)
-
-	encrypted, err := s.client.Get(ctx, redisKey).Bytes()
+	encrypted, err := s.client.Get(ctx, s.sessionKey(token)).Bytes()
 	if errors.Is(err, redis.Nil) {
 		return nil, ErrSessionNotFound
 	} else if err != nil {
 		return nil, fmt.Errorf("redis get failed: %w", err)
 	}
-
-	encKey, err := crypto.DeriveKeyHKDF(token, s.masterSecret, []byte(hkdfInfoSession))
-	if err != nil {
-		return nil, fmt.Errorf("failed to derive encryption key: %w", err)
-	}
-
-	decrypted, err := crypto.Decrypt(encrypted, encKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt session: %w", err)
-	}
-
-	var session SessionData
-	if err := json.Unmarshal(decrypted, &session); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
-	}
-
-	if !session.ExpiresAt.IsZero() && time.Now().After(session.ExpiresAt) {
-		return nil, ErrSessionExpired
-	}
-
-	return &session, nil
+	return s.openSession(token, encrypted)
 }
 
 // DeleteSession removes a session from Redis.
 func (s *RedisSessionStore) DeleteSession(ctx context.Context, token string) error {
-	redisKey := sessionKeyPrefix + crypto.HashTokenKey(token, s.masterSecret)
-	return s.client.Del(ctx, redisKey).Err()
+	return s.client.Del(ctx, s.sessionKey(token)).Err()
 }
 
+func (s *RedisSessionStore) sessionKey(token string) string {
+	return sessionKeyPrefix + crypto.HashTokenKey(token, s.masterSecret)
+}
+
+// sealSession serializes and encrypts a session under a key derived from its access token.
+func (s *RedisSessionStore) sealSession(token string, session *SessionData) ([]byte, error) {
+	encKey, err := crypto.DeriveKeyHKDF(token, s.masterSecret, []byte(hkdfInfoSession))
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive encryption key: %w", err)
+	}
+	payload, err := json.Marshal(sessionToMap(session))
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal session: %w", err)
+	}
+	encrypted, err := crypto.Encrypt(payload, encKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encrypt session: %w", err)
+	}
+	return encrypted, nil
+}
+
+// openSession decrypts a stored session and rejects it once it has expired.
+func (s *RedisSessionStore) openSession(token string, encrypted []byte) (*SessionData, error) {
+	encKey, err := crypto.DeriveKeyHKDF(token, s.masterSecret, []byte(hkdfInfoSession))
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive encryption key: %w", err)
+	}
+	decrypted, err := crypto.Decrypt(encrypted, encKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to decrypt session: %w", err)
+	}
+	var session SessionData
+	if err := json.Unmarshal(decrypted, &session); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
+	}
+	if !session.ExpiresAt.IsZero() && time.Now().After(session.ExpiresAt) {
+		return nil, ErrSessionExpired
+	}
+	return &session, nil
+}
+
+// compareAndSetSessionScript replaces the value of KEYS[1] with ARGV[2] (TTL ARGV[3] in ms) only
+// while it still holds ARGV[1]. It returns 1 on success, 0 when the key no longer exists and -1
+// when another writer changed it.
+var compareAndSetSessionScript = redis.NewScript(`
+	local current = redis.call('GET', KEYS[1])
+	if not current then
+		return 0
+	end
+	if current ~= ARGV[1] then
+		return -1
+	end
+	redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])
+	return 1
+`)
+
+// maxUpdateGrafanaSessionAttempts bounds the retries of UpdateGrafanaSession when another writer
+// changes the session between its read and its conditional write.
+const maxUpdateGrafanaSessionAttempts = 3
+
+// errSessionChanged reports that the session was rewritten between the read and the
+// conditional write of UpdateGrafanaSession.
+var errSessionChanged = errors.New("session changed concurrently")
+
 // UpdateGrafanaSession updates the Grafana session cookie inside an existing encrypted session.
+// The write is a compare-and-set against the value that was read, so a session deleted while a
+// rotation is in flight (revocation, client cut-off) is never written back: ErrSessionNotFound is
+// returned instead. A bound refresh session is updated only while its key still exists.
 func (s *RedisSessionStore) UpdateGrafanaSession(ctx context.Context, token string, newGrafanaSession string, ttl time.Duration) error {
-	session, err := s.GetSession(ctx, token)
+	var session *SessionData
+	err := errSessionChanged
+	for attempt := 0; attempt < maxUpdateGrafanaSessionAttempts && errors.Is(err, errSessionChanged); attempt++ {
+		session, err = s.compareAndSetGrafanaSession(ctx, token, newGrafanaSession, ttl)
+	}
 	if err != nil {
 		return err
 	}
-	session.GrafanaSession = newGrafanaSession
-	session.LastRotatedAt = time.Now()
-	if ttl <= 0 {
-		ttl = s.client.TTL(ctx, sessionKeyPrefix+crypto.HashTokenKey(token, s.masterSecret)).Val()
-		if ttl <= 0 {
-			ttl = 2 * time.Hour
-		}
-	}
-	session.ExpiresAt = time.Now().Add(ttl)
-	if err := s.SaveSession(ctx, token, session, ttl); err != nil {
-		return err
-	}
 
-	// Keep refresh token session in sync if bound and still active in Redis
+	// Keep refresh token session in sync if bound and still active in Redis. SET XX never
+	// recreates a refresh session that was consumed or revoked after its TTL was read.
 	if session.RefreshToken != "" {
 		refKey := refreshKeyPrefix + crypto.HashTokenKey(session.RefreshToken, s.masterSecret)
-		refTTL := s.client.TTL(ctx, refKey).Val()
+		refTTL := s.client.PTTL(ctx, refKey).Val()
 		if refTTL > 0 {
 			refSession := *session
 			refSession.ExpiresAt = time.Now().Add(refTTL)
-			_ = s.SaveRefreshTokenSession(ctx, session.RefreshToken, &refSession, refTTL)
+			_ = s.saveRefreshTokenSession(ctx, session.RefreshToken, &refSession, refTTL, true)
 		}
 	}
 
 	return nil
 }
 
+// compareAndSetGrafanaSession performs one read and conditional write of UpdateGrafanaSession and
+// returns the session as written.
+func (s *RedisSessionStore) compareAndSetGrafanaSession(ctx context.Context, token string, newGrafanaSession string, ttl time.Duration) (*SessionData, error) {
+	redisKey := s.sessionKey(token)
+	current, err := s.client.Get(ctx, redisKey).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrSessionNotFound
+	} else if err != nil {
+		return nil, fmt.Errorf("redis get failed: %w", err)
+	}
+	session, err := s.openSession(token, current)
+	if err != nil {
+		return nil, err
+	}
+
+	session.GrafanaSession = newGrafanaSession
+	session.LastRotatedAt = time.Now()
+	if ttl <= 0 {
+		ttl = s.client.PTTL(ctx, redisKey).Val()
+		if ttl <= 0 {
+			ttl = 2 * time.Hour
+		}
+	}
+	session.ExpiresAt = time.Now().Add(ttl)
+
+	updated, err := s.sealSession(token, session)
+	if err != nil {
+		return nil, err
+	}
+	ttlMillis := ttl.Milliseconds()
+	if ttlMillis < 1 {
+		ttlMillis = 1
+	}
+	res, err := compareAndSetSessionScript.Run(ctx, s.client, []string{redisKey}, current, updated, ttlMillis).Int()
+	if err != nil {
+		return nil, fmt.Errorf("redis compare-and-set session failed: %w", err)
+	}
+	switch res {
+	case 1:
+		return session, nil
+	case 0:
+		return nil, ErrSessionNotFound
+	default:
+		return nil, errSessionChanged
+	}
+}
+
 // SaveRefreshTokenSession stores the full session encrypted under the refresh token with RefreshTTL (e.g. 30 days).
 // This completely decouples the refresh token lifecycle from ephemeral access token expiration.
 func (s *RedisSessionStore) SaveRefreshTokenSession(ctx context.Context, refreshToken string, session *SessionData, ttl time.Duration) error {
+	return s.saveRefreshTokenSession(ctx, refreshToken, session, ttl, false)
+}
+
+// saveRefreshTokenSession encrypts and stores a refresh session. With onlyIfExists it writes only
+// over an existing key (SET XX), so a consumed or revoked refresh token is never recreated.
+func (s *RedisSessionStore) saveRefreshTokenSession(ctx context.Context, refreshToken string, session *SessionData, ttl time.Duration, onlyIfExists bool) error {
 	redisKey := refreshKeyPrefix + crypto.HashTokenKey(refreshToken, s.masterSecret)
 
 	encKey, err := crypto.DeriveKeyHKDF(refreshToken, s.masterSecret, []byte(hkdfInfoRefresh))
@@ -269,6 +345,12 @@ func (s *RedisSessionStore) SaveRefreshTokenSession(ctx context.Context, refresh
 		return fmt.Errorf("failed to encrypt refresh session: %w", err)
 	}
 
+	if onlyIfExists {
+		if err := s.client.SetXX(ctx, redisKey, encrypted, ttl).Err(); err != nil {
+			return fmt.Errorf("redis set refresh session failed: %w", err)
+		}
+		return nil
+	}
 	if err := s.client.Set(ctx, redisKey, encrypted, ttl).Err(); err != nil {
 		return fmt.Errorf("redis set refresh session failed: %w", err)
 	}
