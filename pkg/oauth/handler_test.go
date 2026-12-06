@@ -468,7 +468,19 @@ func TestHandler_RefreshTokenGrant(t *testing.T) {
 	assert.Equal(t, "bob", newSess.Username)
 	assert.Equal(t, "valid_grafana_session_123", newSess.GrafanaSession)
 
-	// Case 2: Grafana session expired -> Refresh must be rejected with 401
+	// Case 2: a consumed refresh token is rejected with 400 invalid_grant (RFC 6749 Section 5.2)
+	reuseForm := url.Values{}
+	reuseForm.Set("grant_type", "refresh_token")
+	reuseForm.Set("refresh_token", oldRefreshToken)
+	reuseReq := httptest.NewRequest(http.MethodPost, "/mcp/auth/token", strings.NewReader(reuseForm.Encode()))
+	reuseReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reuseRec := httptest.NewRecorder()
+	h.HandleToken(reuseRec, reuseReq)
+	assert.Equal(t, http.StatusBadRequest, reuseRec.Code)
+	assert.Contains(t, reuseRec.Body.String(), `"error":"invalid_grant"`)
+	assert.Contains(t, reuseRec.Body.String(), "refresh token is invalid, expired, or already used")
+
+	// Case 3: Grafana session expired (rotation unsupported, user lookup fails) -> 400 invalid_grant
 	expiredAccessToken := "mcp_at_expired_grafana"
 	expiredRefreshToken := "mcp_rt_expired_grafana"
 	expiredSess := &store.SessionData{
@@ -490,7 +502,8 @@ func TestHandler_RefreshTokenGrant(t *testing.T) {
 	tokenRecExpired := httptest.NewRecorder()
 
 	h.HandleToken(tokenRecExpired, tokenReqExpired)
-	assert.Equal(t, http.StatusUnauthorized, tokenRecExpired.Code)
+	assert.Equal(t, http.StatusBadRequest, tokenRecExpired.Code)
+	assert.Contains(t, tokenRecExpired.Body.String(), `"error":"invalid_grant"`)
 	assert.Contains(t, tokenRecExpired.Body.String(), "associated Grafana session has expired or was revoked")
 }
 
@@ -1505,6 +1518,28 @@ func TestHandler_RefreshTokenGrant_WithGrafanaRotation(t *testing.T) {
 	refSess, err := st.GetAndDeleteRefreshSession(ctx, resp.RefreshToken)
 	require.NoError(t, err)
 	assert.Equal(t, "rotated_grafana_session_888", refSess.GrafanaSession, "Refresh token session must store rotated Grafana cookie")
+
+	// A session that Grafana rejects on rotation is answered with 400 invalid_grant (RFC 6749 Section 5.2)
+	revokedRT := "rt_revoked_upstream"
+	revokedSess := &store.SessionData{
+		UserID:         "42",
+		Username:       "bob",
+		GrafanaSession: "revoked_grafana_session",
+		RefreshToken:   revokedRT,
+		ExpiresAt:      time.Now().Add(1 * time.Hour),
+	}
+	require.NoError(t, st.SaveRefreshTokenSession(ctx, revokedRT, revokedSess, 24*time.Hour))
+
+	revokedForm := url.Values{}
+	revokedForm.Set("grant_type", "refresh_token")
+	revokedForm.Set("refresh_token", revokedRT)
+	revokedReq := httptest.NewRequest(http.MethodPost, "/mcp/auth/token", strings.NewReader(revokedForm.Encode()))
+	revokedReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	revokedRec := httptest.NewRecorder()
+	h.HandleToken(revokedRec, revokedReq)
+	assert.Equal(t, http.StatusBadRequest, revokedRec.Code)
+	assert.Contains(t, revokedRec.Body.String(), `"error":"invalid_grant"`)
+	assert.Contains(t, revokedRec.Body.String(), "associated Grafana session has expired or was revoked")
 }
 
 func TestHandleLogin_PreservesOriginalBrowserSessionWithPromptLogin(t *testing.T) {

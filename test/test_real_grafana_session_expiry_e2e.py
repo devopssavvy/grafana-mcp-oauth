@@ -19,7 +19,7 @@ Test Suites:
    - Verify RFC 7009 HTTP 200 response
    - Verify dedicated upstream Grafana session is revoked in Grafana database (401)
    - Verify MCP tool requests immediately rejected with HTTP 401 (invalid_token)
-   - Verify associated refresh token is also revoked (HTTP 401 invalid_grant)
+   - Verify associated refresh token is also revoked (HTTP 400 invalid_grant)
    - Verify RFC 7009 idempotent second revocation returns HTTP 200 OK
 
 3. Suite 3: Client-Side RFC 7009 Token Revocation (Refresh Token)
@@ -27,7 +27,7 @@ Test Suites:
    - Revoke token via POST /mcp/auth/revoke (token=<refresh_token>, hint=refresh_token)
    - Verify RFC 7009 HTTP 200 response
    - Verify dedicated upstream Grafana session is revoked in Grafana database (401)
-   - Verify refresh token exchange is rejected with HTTP 401 invalid_grant
+   - Verify refresh token exchange is rejected with HTTP 400 invalid_grant
 
 4. Suite 4: Client-Side Revocation RFC Compliance & Edge Cases
    - Verify GET /mcp/auth/revoke returns HTTP 405 Method Not Allowed with Allow: POST
@@ -255,7 +255,7 @@ def run_suite_upstream_expiry():
     print(f"[+] SUCCESS: Request immediately rejected with HTTP 401: {resp2.text.strip()}")
     assert "invalid_token" in resp2.headers.get("WWW-Authenticate", "")
 
-    print("\n[Suite 1 - Step 7] Verifying refresh token exchange rejected with 401 invalid_grant...")
+    print("\n[Suite 1 - Step 7] Verifying refresh token exchange rejected with 400 invalid_grant...")
     ref_resp = requests.post(
         f"{ENVOY_BASE_URL}/mcp/auth/token",
         data={
@@ -265,10 +265,10 @@ def run_suite_upstream_expiry():
         },
         timeout=10,
     )
-    if ref_resp.status_code != 401:
-        print(f"[-] FAILED: Expected 401 for refresh token, got {ref_resp.status_code}: {ref_resp.text}")
+    if ref_resp.status_code != 400 or ref_resp.json().get("error") != "invalid_grant":
+        print(f"[-] FAILED: Expected 400 invalid_grant for refresh token, got {ref_resp.status_code}: {ref_resp.text}")
         sys.exit(1)
-    print(f"[+] SUCCESS: Refresh token rejected with HTTP 401 invalid_grant")
+    print(f"[+] SUCCESS: Refresh token rejected with HTTP 400 invalid_grant")
 
     print("\n[Suite 1 - Step 8] Verifying refresh token cannot be reused...")
     reused_resp = requests.post(
@@ -280,8 +280,8 @@ def run_suite_upstream_expiry():
         },
         timeout=10,
     )
-    if reused_resp.status_code != 401:
-        print(f"[-] FAILED: Reused refresh token expected 401, got {reused_resp.status_code}")
+    if reused_resp.status_code != 400 or reused_resp.json().get("error") != "invalid_grant":
+        print(f"[-] FAILED: Reused refresh token expected 400 invalid_grant, got {reused_resp.status_code}: {reused_resp.text}")
         sys.exit(1)
     print(f"[+] SUCCESS: Consumed refresh token permanently rejected")
     print("\n[+] SUITE 1 PASSED: Upstream expiration & pruning confirmed.")
@@ -356,10 +356,10 @@ def run_suite_client_side_revocation_access_token():
         },
         timeout=10,
     )
-    if ref_resp.status_code != 401:
-        print(f"[-] FAILED: Expected 401 for refresh token of revoked session, got {ref_resp.status_code}: {ref_resp.text}")
+    if ref_resp.status_code != 400 or ref_resp.json().get("error") != "invalid_grant":
+        print(f"[-] FAILED: Expected 400 invalid_grant for refresh token of revoked session, got {ref_resp.status_code}: {ref_resp.text}")
         sys.exit(1)
-    print(f"[+] SUCCESS: Associated refresh token rejected with HTTP 401 invalid_grant")
+    print(f"[+] SUCCESS: Associated refresh token rejected with HTTP 400 invalid_grant")
 
     print("\n[Suite 2 - Step 7] Verifying RFC 7009 idempotent second revocation returns HTTP 200 OK...")
     second_revoke = requests.post(
@@ -419,10 +419,10 @@ def run_suite_client_side_revocation_refresh_token():
         },
         timeout=10,
     )
-    if ref_resp.status_code != 401:
-        print(f"[-] FAILED: Expected 401 for revoked refresh token, got {ref_resp.status_code}: {ref_resp.text}")
+    if ref_resp.status_code != 400 or ref_resp.json().get("error") != "invalid_grant":
+        print(f"[-] FAILED: Expected 400 invalid_grant for revoked refresh token, got {ref_resp.status_code}: {ref_resp.text}")
         sys.exit(1)
-    print(f"[+] SUCCESS: Revoked refresh token rejected with HTTP 401 invalid_grant")
+    print(f"[+] SUCCESS: Revoked refresh token rejected with HTTP 400 invalid_grant")
 
     print("\n[Suite 3 - Step 4] Verifying associated access token is also revoked immediately...")
     headers = {"Authorization": f"Bearer {access_token}", "Content-Type": "application/json"}

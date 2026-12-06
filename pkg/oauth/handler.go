@@ -828,7 +828,7 @@ func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	// Atomically retrieve and delete the refresh session using Lua script (eliminates race condition & enforces single-use)
 	session, err := h.store.GetAndDeleteRefreshSession(r.Context(), refreshToken)
 	if err != nil {
-		sendTokenError(w, http.StatusUnauthorized, "invalid_grant", "refresh token is invalid, expired, or already used")
+		sendTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid, expired, or already used")
 		return
 	}
 
@@ -854,13 +854,13 @@ func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request
 	if rotErr != nil {
 		if errors.Is(rotErr, ErrGrafanaSessionInvalid) {
 			h.cfg.Logger.Warn("Refresh token rejected: upstream Grafana session expired or revoked", "error", rotErr)
-			sendTokenError(w, http.StatusUnauthorized, "invalid_grant", "associated Grafana session has expired or was revoked")
+			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "associated Grafana session has expired or was revoked")
 			return
 		}
 		// If rotation encountered an unexpected error (e.g. endpoint not found on older Grafana), fall back to verifying user
 		if _, uErr := h.fetchGrafanaUser(r.Context(), session.GrafanaSession); uErr != nil {
 			h.cfg.Logger.Warn("Refresh token rejected: upstream Grafana session expired or revoked", "error", uErr)
-			sendTokenError(w, http.StatusUnauthorized, "invalid_grant", "associated Grafana session has expired or was revoked")
+			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "associated Grafana session has expired or was revoked")
 			return
 		}
 	} else if rotatedSession != "" {
