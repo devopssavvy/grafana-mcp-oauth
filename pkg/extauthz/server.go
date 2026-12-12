@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 	"google.golang.org/grpc/codes"
 
 	"grafana-mcp-oauth/pkg/clients"
+	"grafana-mcp-oauth/pkg/headers"
 	"grafana-mcp-oauth/pkg/oauth"
 	"grafana-mcp-oauth/pkg/store"
 )
@@ -106,13 +109,13 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 		return s.buildDeniedResponse("Missing HTTP request attributes", http.StatusBadRequest, s.challenge("", "")), nil
 	}
 
-	headers := httpReq.GetHeaders()
-	authHeader := getHeader(headers, "authorization")
+	reqHeaders := httpReq.GetHeaders()
+	authHeader := getHeader(reqHeaders, "authorization")
 	token := extractBearerToken(authHeader)
 
 	if token == "" {
 		s.logger.Warn("ext_authz rejected: missing or invalid Authorization header",
-			"path", httpReq.GetPath(),
+			"path", pathWithoutQuery(httpReq.GetPath()),
 			"method", httpReq.GetMethod(),
 		)
 		return s.buildDeniedResponse("Unauthorized: Missing or invalid Bearer token", http.StatusUnauthorized, s.challenge("", "")), nil
@@ -123,7 +126,7 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 	if err != nil {
 		s.logger.Warn("ext_authz rejected: invalid or expired session",
 			"error", err,
-			"path", httpReq.GetPath(),
+			"path", pathWithoutQuery(httpReq.GetPath()),
 		)
 		return s.buildDeniedResponse("Unauthorized: Session invalid or expired", http.StatusUnauthorized, s.challenge("invalid_token", "")), nil
 	}
@@ -135,11 +138,11 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 
 	s.logger.Debug("ext_authz approved: injecting grafana_session",
 		"username", session.Username,
-		"path", httpReq.GetPath(),
+		"path", pathWithoutQuery(httpReq.GetPath()),
 	)
 
 	// Combine with existing cookies if any, ensuring grafana_session is injected
-	existingCookie := getHeader(headers, "cookie")
+	existingCookie := getHeader(reqHeaders, "cookie")
 	injectedCookie := buildCookieHeader(existingCookie, session.GrafanaSession)
 
 	// Build success response with header mutation
@@ -160,8 +163,9 @@ func (s *Server) Check(ctx context.Context, req *authv3.CheckRequest) (*authv3.C
 				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 			},
 		},
-		// Remove incoming Bearer Authorization credential so it cannot leak upstream
-		HeadersToRemove: []string{"authorization"},
+		// Remove the incoming Bearer credential so it cannot leak upstream, and every client header
+		// that could redirect or re-authenticate the request carrying the injected session.
+		HeadersToRemove: append([]string{"authorization"}, headers.ToRemove(slices.Collect(maps.Keys(reqHeaders)))...),
 	}
 
 	return &authv3.CheckResponse{
@@ -202,7 +206,8 @@ func (s *Server) HandleHTTPCheck(w http.ResponseWriter, r *http.Request) {
 	cookieVal := buildCookieHeader(r.Header.Get("Cookie"), session.GrafanaSession)
 	w.Header().Set("Cookie", cookieVal)
 	w.Header().Set("X-Forwarded-User", session.Username)
-	w.Header().Set("x-envoy-auth-headers-to-remove", "authorization")
+	remove := headers.ToRemove(slices.Collect(maps.Keys(r.Header)))
+	w.Header().Set("x-envoy-auth-headers-to-remove", strings.Join(append([]string{"authorization"}, remove...), ","))
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -245,6 +250,12 @@ func (s *Server) buildDeniedResponse(message string, httpStatus int, challenge s
 			},
 		},
 	}
+}
+
+// pathWithoutQuery keeps query parameters, which carry MCP session IDs, out of the logs.
+func pathWithoutQuery(path string) string {
+	path, _, _ = strings.Cut(path, "?")
+	return path
 }
 
 func extractBearerToken(h string) string {

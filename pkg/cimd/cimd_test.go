@@ -167,6 +167,48 @@ func TestSSRF_IsBlockedIP(t *testing.T) {
 	// IPv6 ULA & Link-local
 	assert.True(t, cimd.IsBlockedIP(net.ParseIP("fc00::1"), false))
 	assert.True(t, cimd.IsBlockedIP(net.ParseIP("fe80::1"), false))
+
+	// 6to4 embeds an IPv4 address; site-local is deprecated but still routed on some networks
+	assert.True(t, cimd.IsBlockedIP(net.ParseIP("2002:a9fe:a9fe::1"), false))
+	assert.True(t, cimd.IsBlockedIP(net.ParseIP("fec0::1"), false))
+}
+
+// ttlRecordingCache records the TTL a fetched document was cached with.
+type ttlRecordingCache struct {
+	cimd.Cache
+	ttl time.Duration
+}
+
+func (c *ttlRecordingCache) Set(ctx context.Context, clientID string, doc *cimd.Document, ttl time.Duration) error {
+	c.ttl = ttl
+	return c.Cache.Set(ctx, clientID, doc, ttl)
+}
+
+func TestFetcher_CapsDocumentMaxAge(t *testing.T) {
+	for _, tc := range []struct {
+		maxAge string
+		want   time.Duration
+	}{
+		{"600", 10 * time.Minute},
+		{"315360000", 24 * time.Hour},
+		{"999999999999", 24 * time.Hour},
+	} {
+		t.Run(tc.maxAge, func(t *testing.T) {
+			var clientID string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("Cache-Control", "max-age="+tc.maxAge)
+				fmt.Fprintf(w, `{"client_id":%q,"client_name":"n","redirect_uris":["http://127.0.0.1/cb"]}`, clientID)
+			}))
+			defer srv.Close()
+			clientID = srv.URL + "/client.json"
+
+			cache := &ttlRecordingCache{Cache: cimd.NewMemoryCache()}
+			_, err := cimd.NewFetcher(cimd.FetcherConfig{AllowInsecureHTTP: true, Cache: cache}).Fetch(context.Background(), clientID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cache.ttl)
+		})
+	}
 }
 
 func TestMemoryCache(t *testing.T) {

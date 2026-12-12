@@ -42,8 +42,10 @@ func init() {
 		"100::/64",       // Discard prefix
 		"2001::/23",      // IETF Protocol Assignments
 		"2001:db8::/32",  // Documentation
+		"2002::/16",      // 6to4 (embeds an arbitrary IPv4 address)
 		"fc00::/7",       // Unique Local Address (ULA)
 		"fe80::/10",      // Link-local unicast
+		"fec0::/10",      // Site-local (deprecated, RFC 3879)
 		"ff00::/8",       // Multicast
 	}
 
