@@ -70,6 +70,14 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  COOKIE_PATH          Cookie path for Grafana session and redirect cookies (default /)\n")
 		fmt.Fprintf(os.Stderr, "  FORCE_DEDICATED_SESSION Enforce dedicated Grafana session creation and browser cookie restoration (default true)\n")
 		fmt.Fprintf(os.Stderr, "  TRUSTED_PROXIES      Comma-separated list of trusted proxy IPs/CIDRs for X-Forwarded-For\n")
+		fmt.Fprintf(os.Stderr, "  MAX_ACCESS_TOKEN_LIFETIME Maximum usable lifetime of an access token (default 24h)\n")
+		fmt.Fprintf(os.Stderr, "  MAX_REFRESH_TOKEN_LIFETIME Longest a login can keep refreshing, from the login (default 720h)\n")
+		fmt.Fprintf(os.Stderr, "  OAUTH_CONSENT_ENABLED Ask the user to approve each client before authorizing it (default true)\n")
+		fmt.Fprintf(os.Stderr, "  EXTAUTHZ_HTTP_PORT   Port of the internal HTTP ext_authz listener; unset disables it\n")
+		fmt.Fprintf(os.Stderr, "  EXTAUTHZ_HTTP_HOST   Interface of the internal HTTP ext_authz listener (default BIND_HOST)\n")
+		fmt.Fprintf(os.Stderr, "  GRPC_REFLECTION_ENABLED Register gRPC server reflection (default false)\n")
+		fmt.Fprintf(os.Stderr, "  PEER_FORWARDING_ENABLED Replay a request to the replica that owns its MCP session (default false)\n")
+		fmt.Fprintf(os.Stderr, "  PEER_ALLOWED_CIDRS   Networks peer replicas may be reached on when forwarding is enabled (default private ranges)\n")
 	}
 
 	flag.Parse()
@@ -166,7 +174,11 @@ func main() {
 		"redis_addr", cfg.RedisAddr,
 		"redis_tls_enabled", cfg.RedisTLSEnabled,
 		"redis_mtls_enabled", (cfg.RedisCertPath != "" && cfg.RedisKeyPath != ""),
-		"master_secret_fingerprint", cfg.MasterSecretFingerprint(),
+		"master_secret", cfg.MasterSecretMode(),
+		"max_access_token_lifetime", cfg.MaxAccessTokenLifetime,
+		"max_refresh_token_lifetime", cfg.MaxRefreshTokenLifetime,
+		"consent_enabled", !cfg.DisableConsent,
+		"peer_forwarding_enabled", cfg.PeerForwardingEnabled,
 	)
 
 	if cfg.RedisTLSInsecureSkipVerify {

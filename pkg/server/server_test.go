@@ -2,12 +2,15 @@ package server_test
 
 import (
 	"context"
+	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +19,9 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	reflectionpb "google.golang.org/grpc/reflection/grpc_reflection_v1"
 	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/config"
 	"grafana-mcp-oauth/pkg/server"
@@ -126,6 +132,9 @@ func TestServer_ExtAuthzMode(t *testing.T) {
 	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
+	checkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
 	cfg := &config.AppConfig{
 		Mode:         server.ModeExtAuthz,
 		BaseURL:      "http://" + httpLn.Addr().String(),
@@ -135,10 +144,11 @@ func TestServer_ExtAuthzMode(t *testing.T) {
 	}
 
 	srv, err := server.New(server.Options{
-		Config:       cfg,
-		HTTPListener: httpLn,
-		GRPCListener: grpcLn,
-		RedisClient:  rdb,
+		Config:           cfg,
+		HTTPListener:     httpLn,
+		GRPCListener:     grpcLn,
+		ExtAuthzListener: checkLn,
+		RedisClient:      rdb,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, server.ModeExtAuthz, srv.Mode())
@@ -155,11 +165,16 @@ func TestServer_ExtAuthzMode(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	_ = resp.Body.Close()
 
-	// Verify /extauthz/check is handled (returns 401 Unauthorized because no Authorization header)
-	respCheck, err := client.Get("http://" + srv.HTTPAddr() + "/extauthz/check")
+	// /extauthz/check answers on the internal listener (401 without a token) and not on the public one
+	respCheck, err := client.Get("http://" + srv.ExtAuthzHTTPAddr() + "/extauthz/check")
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusUnauthorized, respCheck.StatusCode)
+	assert.Equal(t, "nosniff", respCheck.Header.Get("X-Content-Type-Options"))
 	_ = respCheck.Body.Close()
+	respPublic, err := client.Get("http://" + srv.HTTPAddr() + "/extauthz/check")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, respPublic.StatusCode)
+	_ = respPublic.Body.Close()
 
 	// Verify /mcp/auth/check is NOT registered (must return 404 to prevent session oracle exposure)
 	respOracleCheck, err := client.Get("http://" + srv.HTTPAddr() + "/mcp/auth/check")
@@ -189,6 +204,9 @@ func TestServer_AllMode(t *testing.T) {
 	grpcLn, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
+	checkLn, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
 	cfg := &config.AppConfig{
 		Mode:         server.ModeAll,
 		BaseURL:      "http://" + httpLn.Addr().String(),
@@ -199,10 +217,11 @@ func TestServer_AllMode(t *testing.T) {
 	}
 
 	srv, err := server.New(server.Options{
-		Config:       cfg,
-		HTTPListener: httpLn,
-		GRPCListener: grpcLn,
-		RedisClient:  rdb,
+		Config:           cfg,
+		HTTPListener:     httpLn,
+		GRPCListener:     grpcLn,
+		ExtAuthzListener: checkLn,
+		RedisClient:      rdb,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, server.ModeAll, srv.Mode())
@@ -219,11 +238,16 @@ func TestServer_AllMode(t *testing.T) {
 	assert.Equal(t, http.StatusOK, resp.StatusCode)
 	_ = resp.Body.Close()
 
-	// Verify /extauthz/check is handled (returns 401)
-	respCheck, err := client.Get("http://" + srv.HTTPAddr() + "/extauthz/check")
+	// /extauthz/check answers on the internal listener (401 without a token) and not on the public one
+	respCheck, err := client.Get("http://" + srv.ExtAuthzHTTPAddr() + "/extauthz/check")
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusUnauthorized, respCheck.StatusCode)
+	assert.Equal(t, "nosniff", respCheck.Header.Get("X-Content-Type-Options"))
 	_ = respCheck.Body.Close()
+	respPublic, err := client.Get("http://" + srv.HTTPAddr() + "/extauthz/check")
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNotFound, respPublic.StatusCode)
+	_ = respPublic.Body.Close()
 
 	// Verify /mcp/auth/health
 	respAuthHealth, err := client.Get("http://" + srv.HTTPAddr() + "/mcp/auth/health")
@@ -497,11 +521,14 @@ func TestServer_EndsInadmissibleClientSession(t *testing.T) {
 				ClientProtocols:  clients.Protocols{CIMD: true, DCR: true},
 				OAuthClientsFile: writeClientsFile(t, registry),
 			}
+			checkLn, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
 			srv, err := server.New(server.Options{
-				Config:       cfg,
-				HTTPListener: httpLn,
-				GRPCListener: grpcLn,
-				RedisClient:  rdb,
+				Config:           cfg,
+				HTTPListener:     httpLn,
+				GRPCListener:     grpcLn,
+				ExtAuthzListener: checkLn,
+				RedisClient:      rdb,
 			})
 			require.NoError(t, err)
 			_, err = srv.Start()
@@ -531,7 +558,11 @@ func TestServer_EndsInadmissibleClientSession(t *testing.T) {
 					SharedBrowserSession: true,
 				}, time.Hour))
 
-				req, err := http.NewRequest(http.MethodPost, "http://"+srv.HTTPAddr()+path, strings.NewReader(`{}`))
+				addr := srv.HTTPAddr()
+				if path == "/extauthz/check" {
+					addr = srv.ExtAuthzHTTPAddr()
+				}
+				req, err := http.NewRequest(http.MethodPost, "http://"+addr+path, strings.NewReader(`{}`))
 				require.NoError(t, err)
 				req.Header.Set("Authorization", "Bearer "+token)
 				resp, err := testHTTPClient().Do(req)
@@ -556,6 +587,115 @@ func TestServer_EndsInadmissibleClientSession(t *testing.T) {
 					assert.NoError(t, err, "admissible session must be kept")
 				})
 			}
+		})
+	}
+}
+
+func TestServer_InternalListenersAndReflectionAreOptIn(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		_, rdb := setupTestRedis(t)
+		cfg := &config.AppConfig{
+			Mode:                  server.ModeAll,
+			HTTPHost:              "127.0.0.1",
+			HTTPPort:              "0",
+			GRPCHost:              "127.0.0.1",
+			GRPCPort:              "0",
+			ExtAuthzHTTPHost:      "127.0.0.1",
+			TargetMCPURL:          "http://127.0.0.1:9999",
+			GRPCReflectionEnabled: enabled,
+		}
+		if enabled {
+			cfg.ExtAuthzHTTPPort = "0"
+		}
+		srv, err := server.New(server.Options{Config: cfg, RedisClient: rdb})
+		require.NoError(t, err)
+		_, err = srv.Start()
+		require.NoError(t, err)
+
+		assert.Equal(t, enabled, srv.ExtAuthzHTTPAddr() != "")
+
+		conn, err := grpc.NewClient(srv.GRPCAddr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		stream, err := reflectionpb.NewServerReflectionClient(conn).ServerReflectionInfo(ctx)
+		require.NoError(t, err)
+		err = stream.Send(&reflectionpb.ServerReflectionRequest{
+			MessageRequest: &reflectionpb.ServerReflectionRequest_ListServices{},
+		})
+		// A server that rejects the stream before the request is sent surfaces as EOF here, and its
+		// status on Recv
+		if !errors.Is(err, io.EOF) {
+			require.NoError(t, err)
+		}
+		_, err = stream.Recv()
+		assert.Equal(t, enabled, err == nil, "reflection enabled=%v, err=%v", enabled, err)
+
+		cancel()
+		_ = conn.Close()
+		ctxShut, cancelShut := context.WithTimeout(context.Background(), 2*time.Second)
+		require.NoError(t, srv.Shutdown(ctxShut))
+		cancelShut()
+	}
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestServer_WarnsWhenTheInternalExtAuthzListenerIsNotLoopback(t *testing.T) {
+	for _, tc := range []struct {
+		name, host string
+		wantWarn   bool
+	}{
+		{"all interfaces", "", true},
+		{"unspecified IPv4", "0.0.0.0", true},
+		{"loopback", "127.0.0.1", false},
+		{"IPv6 loopback", "::1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.host == "::1" {
+				if ln, err := net.Listen("tcp", "[::1]:0"); err != nil {
+					t.Skip("IPv6 loopback is not available")
+				} else {
+					_ = ln.Close()
+				}
+			}
+			_, rdb := setupTestRedis(t)
+			var logs syncBuffer
+			cfg := &config.AppConfig{
+				Mode:             server.ModeAll,
+				HTTPHost:         "127.0.0.1",
+				HTTPPort:         "0",
+				GRPCHost:         "127.0.0.1",
+				GRPCPort:         "0",
+				ExtAuthzHTTPHost: tc.host,
+				ExtAuthzHTTPPort: "0",
+				TargetMCPURL:     "http://127.0.0.1:9999",
+			}
+			srv, err := server.New(server.Options{Config: cfg, RedisClient: rdb, Logger: slog.New(slog.NewTextHandler(&logs, nil))})
+			require.NoError(t, err)
+			_, err = srv.Start()
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				_ = srv.Shutdown(ctx)
+			})
+
+			assert.Equal(t, tc.wantWarn, strings.Contains(logs.String(), "ext_authz listener is not bound to loopback"), logs.String())
 		})
 	}
 }

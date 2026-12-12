@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -46,8 +47,13 @@ type Server struct {
 	httpListener net.Listener
 	grpcListener net.Listener
 
-	httpAddr string
-	grpcAddr string
+	// The HTTP ext_authz check answers with the Grafana session, so it has its own internal listener.
+	extAuthzServer   *http.Server
+	extAuthzListener net.Listener
+
+	httpAddr     string
+	grpcAddr     string
+	extAuthzAddr string
 
 	mu      sync.Mutex
 	running bool
@@ -58,8 +64,10 @@ type Options struct {
 	Config       *config.AppConfig
 	HTTPListener net.Listener
 	GRPCListener net.Listener
-	Logger       *slog.Logger
-	RedisClient  *redis.Client
+	// ExtAuthzListener, when set, serves the HTTP ext_authz check regardless of ExtAuthzHTTPPort.
+	ExtAuthzListener net.Listener
+	Logger           *slog.Logger
+	RedisClient      *redis.Client
 }
 
 // New creates and configures a unified Server instance based on Mode.
@@ -146,6 +154,7 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to initialize session store: %w", err)
 	}
+	sessionStore.SetMaxAccessTokenLifetime(cfg.MaxAccessTokenLifetime)
 
 	// 2.5 CIMD Metadata Cache (Two-Tier: L1 Memory + L2 Redis if available)
 	var cimdCache cimd.Cache
@@ -160,30 +169,37 @@ func New(opts Options) (*Server, error) {
 		logger.Info("Initialized CIMD in-memory cache")
 	}
 
+	if cfg.DisableConsent {
+		logger.Warn("The consent page is disabled: clients are authorized without asking the user")
+	}
+
 	// 3. OAuth 2.1 & RFC 9728 Discovery Handler
 	oauthHandler := oauth.NewHandler(oauth.Config{
-		BaseURL:               cfg.BaseURL,
-		GrafanaURL:            cfg.GrafanaURL,
-		GrafanaPublicURL:      cfg.GrafanaPublicURL,
-		CallbackBaseURL:       cfg.CallbackBaseURL,
-		CookieSecure:          cfg.CookieSecure,
-		CookiePath:            cfg.CookiePath,
-		SessionTTL:            cfg.SessionTTL,
-		RefreshTTL:            cfg.RefreshTTL,
-		PendingAuthTTL:        cfg.PendingAuthTTL,
-		AuthCodeTTL:           cfg.AuthCodeTTL,
-		RateLimitLoginRPM:     cfg.RateLimitLoginRPM,
-		RateLimitTokenRPM:     cfg.RateLimitTokenRPM,
-		CIMDEnforcement:       cfg.CIMDEnforcement,
-		ClientProtocols:       clientProtocols,
-		ClientRegistry:        clientRegistry,
-		CIMDAllowInsecureHTTP: cfg.CIMDAllowInsecureHTTP,
-		CIMDCacheTTL:          cfg.CIMDCacheTTL,
-		CIMDCache:             cimdCache,
-		ForceDedicatedSession: cfg.ForceDedicatedSession,
-		TrustedProxies:        cfg.TrustedProxies,
-		RedisClient:           rdb,
-		Logger:                logger,
+		MaxAccessTokenLifetime:  cfg.MaxAccessTokenLifetime,
+		DisableConsent:          cfg.DisableConsent,
+		BaseURL:                 cfg.BaseURL,
+		GrafanaURL:              cfg.GrafanaURL,
+		GrafanaPublicURL:        cfg.GrafanaPublicURL,
+		CallbackBaseURL:         cfg.CallbackBaseURL,
+		CookieSecure:            cfg.CookieSecure,
+		CookiePath:              cfg.CookiePath,
+		SessionTTL:              cfg.SessionTTL,
+		RefreshTTL:              cfg.RefreshTTL,
+		MaxRefreshTokenLifetime: cfg.MaxRefreshTokenLifetime,
+		PendingAuthTTL:          cfg.PendingAuthTTL,
+		AuthCodeTTL:             cfg.AuthCodeTTL,
+		RateLimitLoginRPM:       cfg.RateLimitLoginRPM,
+		RateLimitTokenRPM:       cfg.RateLimitTokenRPM,
+		CIMDEnforcement:         cfg.CIMDEnforcement,
+		ClientProtocols:         clientProtocols,
+		ClientRegistry:          clientRegistry,
+		CIMDAllowInsecureHTTP:   cfg.CIMDAllowInsecureHTTP,
+		CIMDCacheTTL:            cfg.CIMDCacheTTL,
+		CIMDCache:               cimdCache,
+		ForceDedicatedSession:   cfg.ForceDedicatedSession,
+		TrustedProxies:          cfg.TrustedProxies,
+		RedisClient:             rdb,
+		Logger:                  logger,
 	}, sessionStore)
 
 	s := &Server{
@@ -210,15 +226,30 @@ func New(opts Options) (*Server, error) {
 			GrafanaURL:      cfg.GrafanaURL,
 		})
 
-		// HTTP Check endpoint for internal ingress/reverse proxies (NGINX auth_request, Traefik ForwardAuth)
-		// Note: Not exposed under public /mcp/auth/ to prevent external credential oracle attacks
-		mux.HandleFunc("/extauthz/check", extAuthServer.HandleHTTPCheck)
+		// HTTP check for ingresses without gRPC ext_authz (NGINX auth_request, Traefik ForwardAuth). Its
+		// response carries the Grafana session, so it is never served on the public listener.
+		if cfg.ExtAuthzHTTPPort != "" || opts.ExtAuthzListener != nil {
+			checkMux := http.NewServeMux()
+			checkMux.HandleFunc("/extauthz/check", extAuthServer.HandleHTTPCheck)
+			s.extAuthzListener = opts.ExtAuthzListener
+			s.extAuthzServer = &http.Server{
+				Handler:           securityHeaders(checkMux),
+				ReadHeaderTimeout: 5 * time.Second,
+				ReadTimeout:       30 * time.Second,
+				WriteTimeout:      30 * time.Second,
+				IdleTimeout:       120 * time.Second,
+			}
+		}
 
 		// gRPC Server setup
 		grpcServer := grpc.NewServer()
 		authv3.RegisterAuthorizationServer(grpcServer, extAuthServer)
-		reflection.Register(grpcServer)
+		if cfg.GRPCReflectionEnabled {
+			reflection.Register(grpcServer)
+		}
 		s.grpcServer = grpcServer
+	} else if cfg.ExtAuthzHTTPPort != "" {
+		logger.Warn("EXTAUTHZ_HTTP_PORT is set but ignored: it applies to the extauthz and all modes only")
 	}
 
 	// In proxy or all mode: setup Authenticated Reverse Proxy to upstream MCP
@@ -233,6 +264,8 @@ func New(opts Options) (*Server, error) {
 			Logger:           logger,
 			ClientProtocols:  clientProtocols,
 			ClientRegistry:   clientRegistry,
+			PeerAllowedCIDRs: cfg.PeerAllowedCIDRs,
+			PeerForwarding:   cfg.PeerForwardingEnabled,
 		}, sessionStore)
 		if err != nil {
 			return nil, fmt.Errorf("failed to initialize reverse proxy: %w", err)
@@ -262,20 +295,9 @@ func New(opts Options) (*Server, error) {
 </html>`, mode, mode)
 	})
 
-	// Global defensive browser security headers middleware enforcing AGENTS.md §2.4 across all HTTP endpoints
-	securityHeadersMiddleware := func(next http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
-			next.ServeHTTP(w, r)
-		})
-	}
-
 	s.httpServer = &http.Server{
 		Addr:              ":" + cfg.HTTPPort,
-		Handler:           securityHeadersMiddleware(mux),
+		Handler:           securityHeaders(mux),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      0, // 0 for streaming SSE
@@ -283,6 +305,17 @@ func New(opts Options) (*Server, error) {
 	}
 
 	return s, nil
+}
+
+// securityHeaders sets the defensive browser headers of AGENTS.md section 2.4 on every response.
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Start binds listeners upfront and starts serving HTTP (and gRPC if enabled).
@@ -321,9 +354,44 @@ func (s *Server) Start() (<-chan error, error) {
 		s.grpcAddr = s.grpcListener.Addr().String()
 	}
 
-	errChan := make(chan error, 2)
+	// 3. Bind the internal HTTP ext_authz listener if enabled
+	if s.extAuthzServer != nil {
+		if s.extAuthzListener == nil {
+			addr := net.JoinHostPort(s.cfg.ExtAuthzHTTPHost, s.cfg.ExtAuthzHTTPPort)
+			ln, err := net.Listen("tcp", addr)
+			if err != nil {
+				_ = s.httpListener.Close()
+				s.httpListener = nil
+				if s.grpcListener != nil {
+					_ = s.grpcListener.Close()
+					s.grpcListener = nil
+				}
+				return nil, fmt.Errorf("failed to listen on HTTP ext_authz %s: %w", addr, err)
+			}
+			s.extAuthzListener = ln
+		}
+		s.extAuthzAddr = s.extAuthzListener.Addr().String()
+		// The check answers a valid bearer token with the user's Grafana session, so only the ingress
+		// should reach it.
+		if tcp, ok := s.extAuthzListener.Addr().(*net.TCPAddr); ok && !tcp.IP.IsLoopback() {
+			s.logger.Warn("The HTTP ext_authz listener is not bound to loopback: it returns the user's Grafana session to any caller "+
+				"that presents a valid bearer token, so restrict it to the ingress with a NetworkPolicy or mesh policy, or set EXTAUTHZ_HTTP_HOST",
+				"addr", s.extAuthzAddr)
+		}
+	}
 
-	// 3. Launch HTTP serving goroutine
+	errChan := make(chan error, 3)
+
+	if s.extAuthzServer != nil {
+		go func() {
+			s.logger.Info("Internal HTTP ext_authz server listening", "addr", s.extAuthzAddr)
+			if err := s.extAuthzServer.Serve(s.extAuthzListener); err != nil && err != http.ErrServerClosed {
+				errChan <- fmt.Errorf("http ext_authz server error: %w", err)
+			}
+		}()
+	}
+
+	// 4. Launch HTTP serving goroutine
 	go func() {
 		s.logger.Info("HTTP server listening", "mode", s.cfg.Mode, "addr", s.httpAddr)
 		if err := s.httpServer.Serve(s.httpListener); err != nil && err != http.ErrServerClosed {
@@ -331,7 +399,7 @@ func (s *Server) Start() (<-chan error, error) {
 		}
 	}()
 
-	// 4. Launch gRPC serving goroutine if enabled
+	// 5. Launch gRPC serving goroutine if enabled
 	if s.grpcServer != nil && s.grpcListener != nil {
 		go func() {
 			s.logger.Info("gRPC Envoy ext_authz server listening", "mode", s.cfg.Mode, "addr", s.grpcAddr)
@@ -357,6 +425,13 @@ func (s *Server) GRPCAddr() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.grpcAddr
+}
+
+// ExtAuthzHTTPAddr returns the bound internal HTTP ext_authz address (empty if not enabled).
+func (s *Server) ExtAuthzHTTPAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.extAuthzAddr
 }
 
 // Mode returns the active server mode.
@@ -397,6 +472,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}()
 	}
 
+	var extAuthzErr error
+	if s.extAuthzServer != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			extAuthzErr = s.extAuthzServer.Shutdown(ctx)
+		}()
+	}
+
 	// Concurrently drain HTTP server
 	if s.httpServer != nil {
 		wg.Add(1)
@@ -422,5 +506,5 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 	s.running = false
 	s.logger.Info("Shutdown complete")
-	return httpErr
+	return errors.Join(httpErr, extAuthzErr)
 }

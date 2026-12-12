@@ -21,6 +21,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/extauthz"
 	"grafana-mcp-oauth/pkg/oauth"
 	"grafana-mcp-oauth/pkg/store"
@@ -162,19 +163,24 @@ func main() {
 	}
 
 	oauthCfg := oauth.Config{
-		BaseURL:         "http://127.0.0.1:8080",
-		GrafanaURL:      "http://127.0.0.1:3000",
-		CallbackBaseURL: "http://127.0.0.1:8080/mcp/auth/callback",
-		SessionTTL:      2 * time.Hour,
-		RefreshTTL:      30 * 24 * time.Hour,
-		RedisClient:     rdb,
-		Logger:          logger,
+		BaseURL:    "http://127.0.0.1:8080",
+		GrafanaURL: "http://127.0.0.1:3000",
+		// The browser reaches the mock Grafana through the gateway, where the login callback is served
+		GrafanaPublicURL: "http://127.0.0.1:8080",
+		CallbackBaseURL:  "http://127.0.0.1:8080/mcp/auth/callback",
+		SessionTTL:       2 * time.Hour,
+		RefreshTTL:       30 * 24 * time.Hour,
+		RedisClient:      rdb,
+		Logger:           logger,
+		// Loopback-only mock: test/real_agent_flow.py presents an unregistered client_id
+		CIMDEnforcement: "disabled",
 	}
 	oauthHandler := oauth.NewHandler(oauthCfg, sessionStore)
 	extAuthServer := extauthz.NewServer(sessionStore, extauthz.Options{
-		BaseURL:    "http://127.0.0.1:8080",
-		Logger:     logger,
-		GrafanaURL: oauthCfg.GrafanaURL,
+		BaseURL:         "http://127.0.0.1:8080",
+		Logger:          logger,
+		GrafanaURL:      oauthCfg.GrafanaURL,
+		ClientProtocols: clients.ProtocolsFromCIMDEnforcement(oauthCfg.CIMDEnforcement),
 	})
 
 	// Start gRPC ext_authz on :9001
@@ -491,7 +497,8 @@ func main() {
 			forwardReq.Header[k] = v
 		}
 		// #nosec G704 -- test harness local reverse proxy forwarding to 127.0.0.1
-		resp, err := http.DefaultClient.Do(forwardReq)
+		// The browser must receive redirects and their cookies, as from a real gateway
+		resp, err := http.DefaultTransport.RoundTrip(forwardReq)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

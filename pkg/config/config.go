@@ -1,8 +1,6 @@
 package config
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"log/slog"
 	"net"
@@ -12,6 +10,7 @@ import (
 	"time"
 
 	"grafana-mcp-oauth/pkg/clients"
+	"grafana-mcp-oauth/pkg/store"
 )
 
 // AppConfig contains runtime settings loaded from environment variables.
@@ -55,6 +54,14 @@ type AppConfig struct {
 	GrafanaRotationInterval    time.Duration     // Sliding keep-alive rotation interval for Grafana session cookie (default 5m)
 	ForceDedicatedSession      bool              // Enforce creating a separate, dedicated Grafana session for MCP and restoring web cookie (default true)
 	LogLevel                   slog.Level
+	MaxAccessTokenLifetime     time.Duration // Maximum usable lifetime of an access token after issue (default 24h)
+	MaxRefreshTokenLifetime    time.Duration // Longest a login can keep refreshing, measured from the login (default 720h)
+	DisableConsent             bool          // OAUTH_CONSENT_ENABLED=false: skip the consent page
+	ExtAuthzHTTPHost           string        // Interface of the internal HTTP ext_authz listener
+	ExtAuthzHTTPPort           string        // Port of the internal HTTP ext_authz listener; empty disables it
+	GRPCReflectionEnabled      bool          // Register gRPC server reflection (default false)
+	PeerAllowedCIDRs           []*net.IPNet  // Networks peer replicas may be reached on; empty uses the private ranges
+	PeerForwardingEnabled      bool          // PEER_FORWARDING_ENABLED: replay requests to the replica that owns the MCP session (default false)
 }
 
 // LoadFromEnv loads configuration from environment variables with safe defaults.
@@ -278,6 +285,42 @@ func LoadFromEnv() *AppConfig {
 	trustedProxiesRaw := getEnv("TRUSTED_PROXIES", "")
 	trustedProxies := ParseTrustedProxies(trustedProxiesRaw)
 
+	maxAccessTokenLifetime, err := ParseMaxAccessTokenLifetime(os.Getenv("MAX_ACCESS_TOKEN_LIFETIME"))
+	if err != nil {
+		slog.Error("Invalid MAX_ACCESS_TOKEN_LIFETIME", "error", err)
+		os.Exit(1)
+	}
+
+	maxRefreshTokenLifetime, err := ParseMaxRefreshTokenLifetime(os.Getenv("MAX_REFRESH_TOKEN_LIFETIME"))
+	if err != nil {
+		slog.Error("Invalid MAX_REFRESH_TOKEN_LIFETIME", "error", err)
+		os.Exit(1)
+	}
+
+	// Consent stays on unless it is turned off with a recognized boolean
+	consentEnabled := true
+	if v := os.Getenv("OAUTH_CONSENT_ENABLED"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			consentEnabled = b
+		} else {
+			slog.Warn("Invalid OAUTH_CONSENT_ENABLED; keeping the consent page enabled", "value", v)
+		}
+	}
+
+	grpcReflection, _ := strconv.ParseBool(os.Getenv("GRPC_REFLECTION_ENABLED"))
+
+	peerAllowedCIDRs, err := ParsePeerAllowedCIDRs(os.Getenv("PEER_ALLOWED_CIDRS"))
+	if err != nil {
+		slog.Error("Invalid PEER_ALLOWED_CIDRS", "error", err)
+		os.Exit(1)
+	}
+
+	peerForwarding, err := ParsePeerForwardingEnabled(os.Getenv("PEER_FORWARDING_ENABLED"))
+	if err != nil {
+		slog.Error("Invalid PEER_FORWARDING_ENABLED", "error", err)
+		os.Exit(1)
+	}
+
 	return &AppConfig{
 		Mode:                       mode,
 		BaseURL:                    baseURL,
@@ -318,7 +361,87 @@ func LoadFromEnv() *AppConfig {
 		GrafanaRotationInterval:    grafanaRotationInterval,
 		ForceDedicatedSession:      forceDedicatedSession,
 		LogLevel:                   logLevel,
+		MaxAccessTokenLifetime:     maxAccessTokenLifetime,
+		MaxRefreshTokenLifetime:    maxRefreshTokenLifetime,
+		DisableConsent:             !consentEnabled,
+		ExtAuthzHTTPHost:           getEnv("EXTAUTHZ_HTTP_HOST", getEnv("BIND_HOST", "")),
+		ExtAuthzHTTPPort:           strings.TrimSpace(os.Getenv("EXTAUTHZ_HTTP_PORT")),
+		GRPCReflectionEnabled:      grpcReflection,
+		PeerAllowedCIDRs:           peerAllowedCIDRs,
+		PeerForwardingEnabled:      peerForwarding,
 	}
+}
+
+// ParseMaxAccessTokenLifetime parses MAX_ACCESS_TOKEN_LIFETIME, a positive Go duration; empty means
+// the 24h default.
+func ParseMaxAccessTokenLifetime(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return store.DefaultMaxAccessTokenLifetime, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a duration such as 12h or 30m", raw)
+	}
+	if d < time.Second {
+		return 0, fmt.Errorf("%q must be at least 1s", raw)
+	}
+	return d, nil
+}
+
+// maxRefreshTokenLifetimeLimit is the largest MAX_REFRESH_TOKEN_LIFETIME, 10 years. It keeps the
+// lifetime arithmetic far from the limits of a Go duration.
+const maxRefreshTokenLifetimeLimit = 87600 * time.Hour
+
+// ParseMaxRefreshTokenLifetime parses MAX_REFRESH_TOKEN_LIFETIME, a Go duration of at least 1s and at
+// most 87600h; empty means the 720h (30 day) default.
+func ParseMaxRefreshTokenLifetime(raw string) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return store.DefaultMaxRefreshTokenLifetime, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil {
+		return 0, fmt.Errorf("%q is not a duration such as 720h", raw)
+	}
+	if d < time.Second {
+		return 0, fmt.Errorf("%q must be at least 1s", raw)
+	}
+	if d > maxRefreshTokenLifetimeLimit {
+		return 0, fmt.Errorf("%q must be at most 87600h (10 years)", raw)
+	}
+	return d, nil
+}
+
+// ParsePeerForwardingEnabled parses PEER_FORWARDING_ENABLED. Empty means off. An unrecognized value is
+// an error: guessing could leave forwarding on, or off, against the operator's intent.
+func ParsePeerForwardingEnabled(raw string) (bool, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false, nil
+	}
+	enabled, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%q is not a boolean", raw)
+	}
+	return enabled, nil
+}
+
+// ParsePeerAllowedCIDRs parses PEER_ALLOWED_CIDRS. An unreadable entry is an error: ignoring it could
+// leave the list empty, which means the default networks.
+func ParsePeerAllowedCIDRs(raw string) ([]*net.IPNet, error) {
+	var list []*net.IPNet
+	for _, entry := range strings.Split(raw, ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		parsed := ParseTrustedProxies(entry)
+		if len(parsed) == 0 {
+			return nil, fmt.Errorf("%q is not an IP address or CIDR", entry)
+		}
+		list = append(list, parsed...)
+	}
+	return list, nil
 }
 
 // ResolveClientProtocols computes the effective client protocols from the raw OAUTH_CLIENT_PROTOCOLS
@@ -346,18 +469,13 @@ func ResolveClientProtocols(protocolsRaw, cimdEnforcementRaw string) (clients.Pr
 	return p, "", err
 }
 
-// MasterSecretFingerprint returns a cryptographic SHA-256 fingerprint for safe logging without leaking plaintext characters.
-func (c *AppConfig) MasterSecretFingerprint() string {
+// MasterSecretMode describes where encryption keys come from, for logging. Nothing derived from the
+// secret is logged.
+func (c *AppConfig) MasterSecretMode() string {
 	if len(c.MasterSecret) == 0 {
 		return "zero-config (client-derived)"
 	}
-	h := sha256.Sum256(c.MasterSecret)
-	return hex.EncodeToString(h[:4]) + "..."
-}
-
-// MasterSecretHex is maintained for backward compatibility, returning the safe cryptographic fingerprint.
-func (c *AppConfig) MasterSecretHex() string {
-	return c.MasterSecretFingerprint()
+	return "configured"
 }
 
 func getEnv(key, defaultVal string) string {
