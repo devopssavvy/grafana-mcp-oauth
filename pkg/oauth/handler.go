@@ -52,9 +52,16 @@ type Config struct {
 	CIMDCache             cimd.Cache            // Custom or distributed CIMD cache (optional)
 	CIMDFetcher           *cimd.Fetcher         // Custom or mock CIMD fetcher (optional)
 	ForceDedicatedSession bool                  // Enforce dedicated Grafana session creation and browser cookie restoration
-	CookiePath            string                // Cookie Path for Grafana session and redirect cookies (default: "/")
-	HTTPClient            *http.Client
-	Logger                *slog.Logger
+	// MaxAccessTokenLifetime bounds how long an access token stays usable after issue (default 24h). It
+	// must match the session store's, which enforces it.
+	MaxAccessTokenLifetime time.Duration
+	// MaxRefreshTokenLifetime is the longest a login can keep refreshing, measured from the login
+	// (default 30 days). RefreshTTL is the window of one refresh token; the smaller of the two applies.
+	MaxRefreshTokenLifetime time.Duration
+	DisableConsent          bool   // Skip the consent page shown before a client is authorized
+	CookiePath              string // Cookie Path for Grafana session and redirect cookies (default: "/")
+	HTTPClient              *http.Client
+	Logger                  *slog.Logger
 }
 
 func (h *Handler) cookiePath() string {
@@ -66,11 +73,13 @@ func (h *Handler) cookiePath() string {
 
 // Handler manages browser SSO login, MCP client discovery (RFC 9728, RFC 8414), PKCE, and token lifecycle.
 type Handler struct {
-	cfg          Config
-	store        store.SessionStore
-	loginLimiter RateLimiter
-	tokenLimiter RateLimiter
-	cimdFetcher  *cimd.Fetcher
+	cfg            Config
+	store          store.SessionStore
+	loginLimiter   RateLimiter
+	tokenLimiter   RateLimiter
+	consentLimiter RateLimiter
+	cimdFetcher    *cimd.Fetcher
+	reuseGrace     time.Duration
 }
 
 // GrafanaUser is an alias to store.GrafanaUser for API compatibility.
@@ -105,6 +114,12 @@ func NewHandler(cfg Config, s store.SessionStore) *Handler {
 	}
 	if cfg.SessionTTL <= 0 {
 		cfg.SessionTTL = 2 * time.Hour
+	}
+	if cfg.MaxAccessTokenLifetime <= 0 {
+		cfg.MaxAccessTokenLifetime = store.DefaultMaxAccessTokenLifetime
+	}
+	if cfg.MaxRefreshTokenLifetime <= 0 {
+		cfg.MaxRefreshTokenLifetime = store.DefaultMaxRefreshTokenLifetime
 	}
 	if cfg.RefreshTTL <= 0 {
 		cfg.RefreshTTL = 30 * 24 * time.Hour
@@ -155,20 +170,44 @@ func NewHandler(cfg Config, s store.SessionStore) *Handler {
 		}
 	}
 
-	var loginLimiter RateLimiter
-	var tokenLimiter RateLimiter
+	var loginLimiter, tokenLimiter, consentLimiter RateLimiter
 	if redisClient != nil {
+		consentLimiter = NewRedisRateLimiter(redisClient, "mcp:ratelimit:consent", loginRPM, time.Minute, cfg.Logger)
 		loginLimiter = NewRedisRateLimiter(redisClient, "mcp:ratelimit:login", loginRPM, time.Minute, cfg.Logger)
 		tokenLimiter = NewRedisRateLimiter(redisClient, "mcp:ratelimit:token", tokenRPM, time.Minute, cfg.Logger)
 	}
 
 	return &Handler{
-		cfg:          cfg,
-		store:        s,
-		loginLimiter: loginLimiter,
-		tokenLimiter: tokenLimiter,
-		cimdFetcher:  cimdFetcher,
+		cfg:            cfg,
+		store:          s,
+		loginLimiter:   loginLimiter,
+		tokenLimiter:   tokenLimiter,
+		consentLimiter: consentLimiter,
+		cimdFetcher:    cimdFetcher,
+		reuseGrace:     refreshReuseGrace,
 	}
+}
+
+// admitRequest applies limiter to the request and reports whether it may proceed. When Redis cannot be
+// consulted the request is rejected; tooMany writes the endpoint's rate limit response.
+func (h *Handler) admitRequest(w http.ResponseWriter, r *http.Request, limiter RateLimiter, endpoint string, tooMany func()) bool {
+	if limiter == nil {
+		return true
+	}
+	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
+	allowed, err := limiter.Check(r.Context(), clientIP)
+	if err != nil {
+		h.cfg.Logger.Error("Rate limiting unavailable; rejecting request", "endpoint", endpoint, "error", err)
+		sendTemporarilyUnavailable(w, "rate limiting is unavailable, please retry")
+		return false
+	}
+	if !allowed {
+		h.cfg.Logger.Warn("Rate limit exceeded", "endpoint", endpoint, "client_ip", clientIP)
+		w.Header().Set("Retry-After", "60")
+		tooMany()
+		return false
+	}
+	return true
 }
 
 // RegisterRoutes registers OAuth and discovery endpoints on the provided ServeMux.
@@ -192,6 +231,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 
 	// OAuth Endpoints
 	mux.HandleFunc("GET /mcp/auth/login", wrap(h.HandleLogin))
+	mux.HandleFunc("POST /mcp/auth/consent", wrap(h.HandleConsent))
 	mux.HandleFunc("GET /mcp/auth/callback", wrap(h.HandleCallback))
 	mux.HandleFunc("/mcp/auth/token", wrap(h.HandleToken))
 	mux.HandleFunc("/mcp/auth/revoke", wrap(h.HandleRevoke))
@@ -244,13 +284,12 @@ func (h *Handler) HandleAuthorizationServerMetadata(w http.ResponseWriter, r *ht
 // HandleLogin initiates browser SSO by redirecting to Grafana generic OAuth.
 func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	// Rate limiting: 60 requests per minute per IP via distributed Redis
-	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
-	if h.loginLimiter != nil && !h.loginLimiter.Allow(r.Context(), clientIP) {
-		h.cfg.Logger.Warn("Rate limit exceeded on /mcp/auth/login", "client_ip", clientIP)
-		w.Header().Set("Retry-After", "60")
+	if !h.admitRequest(w, r, h.loginLimiter, "/mcp/auth/login", func() {
 		http.Error(w, "rate_limit_exceeded: too many login requests, please try again later", http.StatusTooManyRequests)
+	}) {
 		return
 	}
+	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
 
 	q := r.URL.Query()
 	redirectURI := q.Get("redirect_uri")
@@ -288,7 +327,9 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var clientName string
 	if kind == clients.KindRegistry {
+		clientName = regClient.ClientName
 		// Registry clients may only use their own registered redirect_uris
 		if !regClient.AllowsRedirectURI(redirectURI) {
 			h.cfg.Logger.Warn("Rejected login request with redirect_uri not registered for client", "client_id", BoundedLogValue(clientID), "redirect_uri", BoundedLogValue(redirectURI))
@@ -304,79 +345,74 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		// CIMD per draft-ietf-oauth-client-id-metadata-document: the document must authorize the redirect_uri
 		if kind == clients.KindCIMD {
-			if err := h.validateCIMD(r.Context(), clientID, redirectURI); err != nil {
+			doc, err := h.validateCIMD(r.Context(), clientID, redirectURI)
+			if err != nil {
 				h.cfg.Logger.Warn("Login rejected: CIMD validation failed", "client_id", BoundedLogValue(clientID), "error", BoundedLogValue(err.Error()))
 				http.Error(w, "invalid_client: client metadata document could not be fetched or verified", http.StatusBadRequest)
 				return
 			}
+			clientName = doc.ClientName
 		}
 	}
 
-	// Check if the user already has an active, authenticated Grafana session.
-	// If active, prompt != "login", and ForceDedicatedSession is false, issue the authorization code directly,
-	// preventing redundant SSO redirects and eliminating the "stuck on Grafana page" loop.
-	var origBrowserSession string
-	var origBrowserSessionExpiry string
+	req := &store.PendingAuthRequest{
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		ClientState:         clientState,
+		CodeChallenge:       codeChallenge,
+		CodeChallengeMethod: codeChallengeMethod,
+		Prompt:              q.Get("prompt"),
+	}
+	if !h.cfg.DisableConsent {
+		if clientName == "" {
+			clientName = clientID
+		}
+		h.requestConsent(w, r, req, clientName, consentOrigin(kind))
+		return
+	}
+	h.authorize(w, r, req, redirectFound)
+}
+
+// browserSession returns the grafana_session and grafana_session_expiry cookies of the browser. The
+// first of each is used, as the callback does: browsers send the most specific path first.
+func browserSession(r *http.Request) (session, expiry string) {
 	for _, c := range r.Cookies() {
-		if c.Name == "grafana_session" && isValidGrafanaSession(c.Value) {
-			origBrowserSession = c.Value
-		} else if c.Name == "grafana_session_expiry" && isValidGrafanaExpiry(c.Value) {
-			origBrowserSessionExpiry = c.Value
+		if c.Name == "grafana_session" && session == "" && isValidGrafanaSession(c.Value) {
+			session = c.Value
+		} else if c.Name == "grafana_session_expiry" && expiry == "" && isValidGrafanaExpiry(c.Value) {
+			expiry = c.Value
 		}
 	}
+	return session, expiry
+}
 
-	if q.Get("prompt") != "login" && !h.cfg.ForceDedicatedSession {
-		if origBrowserSession != "" {
-			userInfo, err := h.fetchGrafanaUser(r.Context(), origBrowserSession)
-			if err == nil && userInfo != nil {
-				// Check the redirect target before any authorization code is stored
-				redirectTarget, err := url.Parse(redirectURI)
-				if err != nil || !h.redirectAllowed(clientID, redirectURI) {
-					http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
-					return
-				}
+// authorize carries out a validated and, when required, approved authorization request: it issues a
+// code from the browser's Grafana session in shared-session mode, and otherwise starts Grafana SSO.
+func (h *Handler) authorize(w http.ResponseWriter, r *http.Request, req *store.PendingAuthRequest, redirect redirectFunc) {
+	origBrowserSession, origBrowserSessionExpiry := browserSession(r)
 
-				authCode, err := crypto.GenerateRandomToken("mcp_code_", 32)
-				if err != nil {
-					http.Error(w, "failed to generate authorization code", http.StatusInternalServerError)
-					return
-				}
-
-				authCtx := &store.AuthCodeContext{
-					GrafanaSession:       origBrowserSession,
-					UserInfo:             userInfo,
-					ClientID:             clientID,
-					RedirectURI:          redirectURI,
-					CodeChallenge:        codeChallenge,
-					CodeChallengeMethod:  codeChallengeMethod,
-					ExpiresAt:            time.Now().Add(h.cfg.AuthCodeTTL),
-					SharedBrowserSession: true,
-				}
-
-				if err := h.store.SaveAuthCode(r.Context(), authCode, authCtx, h.cfg.AuthCodeTTL); err != nil {
-					h.cfg.Logger.Error("Failed to store authorization code in Redis", "error", err)
-					http.Error(w, "failed to save authorization code", http.StatusInternalServerError)
-					return
-				}
-
-				tq := redirectTarget.Query()
-				tq.Set("code", authCode)
-				if clientState != "" {
-					tq.Set("state", clientState)
-				}
-				redirectTarget.RawQuery = tq.Encode()
-
-				h.cfg.Logger.Info("Authenticated Grafana session detected: redirecting browser back to MCP client with authorization code",
-					"redirect_uri", redirectURI,
-					"username", userInfo.Login,
-				)
-
-				w.Header().Set("Location", redirectTarget.String())
-				w.WriteHeader(http.StatusFound)
+	// With an active Grafana session, prompt != "login" and ForceDedicatedSession off, issue the code
+	// directly, preventing redundant SSO redirects and the "stuck on Grafana page" loop.
+	if req.Prompt != "login" && !h.cfg.ForceDedicatedSession && origBrowserSession != "" {
+		userInfo, err := h.fetchGrafanaUser(r.Context(), origBrowserSession)
+		if err == nil && userInfo != nil {
+			// Check the redirect target before any authorization code is stored
+			redirectTarget, err := url.Parse(req.RedirectURI)
+			if err != nil || !h.redirectAllowed(req.ClientID, req.RedirectURI) {
+				http.Error(w, "invalid redirect target: not allowed for this client", http.StatusBadRequest)
 				return
 			}
-			h.cfg.Logger.Debug("Existing grafana_session cookie could not be verified against Grafana; proceeding with SSO login flow", "error", err)
+			if !h.issueAuthCode(w, r, req, redirectTarget, origBrowserSession, userInfo, true) {
+				return
+			}
+			h.cfg.Logger.Info("Authenticated Grafana session detected: redirecting browser back to MCP client with authorization code",
+				"redirect_uri", BoundedLogValue(req.RedirectURI),
+				"username", userInfo.Login,
+			)
+			redirect(w, r, redirectTarget.String())
+			return
 		}
+		h.cfg.Logger.Debug("Existing grafana_session cookie could not be verified against Grafana; proceeding with SSO login flow", "error", err)
 	}
 
 	// Generate internal state to track this flow
@@ -387,17 +423,10 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Save pending request to distributed Redis store with 15-minute TTL
-	pendingReq := &store.PendingAuthRequest{
-		ClientID:                     clientID,
-		RedirectURI:                  redirectURI,
-		ClientState:                  clientState,
-		CodeChallenge:                codeChallenge,
-		CodeChallengeMethod:          codeChallengeMethod,
-		OriginalBrowserSession:       origBrowserSession,
-		OriginalBrowserSessionExpiry: origBrowserSessionExpiry,
-		CreatedAt:                    time.Now(),
-	}
-	if err := h.store.SavePendingAuth(r.Context(), internalState, pendingReq, h.cfg.PendingAuthTTL); err != nil {
+	req.OriginalBrowserSession = origBrowserSession
+	req.OriginalBrowserSessionExpiry = origBrowserSessionExpiry
+	req.CreatedAt = time.Now()
+	if err := h.store.SavePendingAuth(r.Context(), internalState, req, h.cfg.PendingAuthTTL); err != nil {
 		h.cfg.Logger.Error("Failed to save pending auth request to store", "error", err)
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
@@ -451,10 +480,73 @@ func (h *Handler) HandleLogin(w http.ResponseWriter, r *http.Request) {
 	)
 
 	h.cfg.Logger.Info("Redirecting user to Grafana SSO login",
-		"client_redirect_uri", redirectURI,
+		"client_redirect_uri", BoundedLogValue(req.RedirectURI),
 	)
 
-	http.Redirect(w, r, grafanaLoginURL, http.StatusFound)
+	redirect(w, r, grafanaLoginURL)
+}
+
+// issueAuthCode stores a one-time authorization code for req and adds it, with the client state, to
+// redirectTarget. On failure it has written the response.
+func (h *Handler) issueAuthCode(w http.ResponseWriter, r *http.Request, req *store.PendingAuthRequest, redirectTarget *url.URL, grafanaSession string, userInfo *store.GrafanaUser, shared bool) bool {
+	authCode, err := crypto.GenerateRandomToken("mcp_code_", 32)
+	if err != nil {
+		http.Error(w, "failed to generate authorization code", http.StatusInternalServerError)
+		return false
+	}
+	authCtx := &store.AuthCodeContext{
+		GrafanaSession:       grafanaSession,
+		UserInfo:             userInfo,
+		ClientID:             req.ClientID,
+		RedirectURI:          req.RedirectURI,
+		CodeChallenge:        req.CodeChallenge,
+		CodeChallengeMethod:  req.CodeChallengeMethod,
+		ExpiresAt:            time.Now().Add(h.cfg.AuthCodeTTL),
+		SharedBrowserSession: shared,
+	}
+	if err := h.store.SaveAuthCode(r.Context(), authCode, authCtx, h.cfg.AuthCodeTTL); err != nil {
+		h.cfg.Logger.Error("Failed to store authorization code in Redis", "error", err)
+		http.Error(w, "failed to save authorization code", http.StatusInternalServerError)
+		return false
+	}
+	q := redirectTarget.Query()
+	q.Set("code", authCode)
+	if req.ClientState != "" {
+		q.Set("state", req.ClientState)
+	}
+	redirectTarget.RawQuery = q.Encode()
+	return true
+}
+
+// separateMCPSession decides who holds the Grafana session found at the callback and reports whether
+// the browser still shares it with the MCP client.
+//
+// A cookie equal to the one the browser had before the login means no session was minted, so it is
+// shared. A new one belongs to the MCP client alone once the browser's previous cookie is restored or,
+// in dedicated mode, once the browser's cookie is cleared. In shared mode the browser keeps it.
+func (h *Handler) separateMCPSession(w http.ResponseWriter, r *http.Request, req *store.PendingAuthRequest, grafanaSession string, userInfo *store.GrafanaUser) (shared bool) {
+	if req.OriginalBrowserSession == grafanaSession {
+		return true
+	}
+	if h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo) {
+		return false
+	}
+	if !h.cfg.ForceDedicatedSession {
+		return true
+	}
+	for _, name := range []string{"grafana_session", "grafana_session_expiry"} {
+		// #nosec G124 -- Secure flag dynamically matches CookieSecure configuration
+		http.SetCookie(w, &http.Cookie{
+			Name:     name,
+			Value:    "",
+			Path:     h.cookiePath(),
+			HttpOnly: name == "grafana_session",
+			SameSite: http.SameSiteLaxMode,
+			Secure:   h.cfg.CookieSecure,
+			MaxAge:   -1,
+		})
+	}
+	return false
 }
 
 // HandleCallback receives the browser redirect from Grafana, extracts grafana_session, and issues an authorization code.
@@ -469,7 +561,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	stateCookie, err := r.Cookie("mcp_auth_state")
 	if err != nil || stateCookie.Value == "" || subtle.ConstantTimeCompare([]byte(stateCookie.Value), []byte(internalState)) != 1 {
 		h.cfg.Logger.Warn("Callback state cookie missing or mismatched (possible OAuth Login CSRF)",
-			"mcp_state", internalState,
+			"state_ref", LogRef(internalState),
 		)
 		http.Error(w, "Authentication failed: state cookie verification failed or CSRF detected.", http.StatusBadRequest)
 		return
@@ -507,8 +599,8 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Retrieve and delete pending auth from distributed store atomically (single-use)
 	req, err := h.store.GetAndDeletePendingAuth(r.Context(), internalState)
-	if err != nil {
-		h.cfg.Logger.Warn("Callback with unknown, expired, or already used mcp_state", "mcp_state", internalState)
+	if err != nil || req.AwaitingConsent {
+		h.cfg.Logger.Warn("Callback with unknown, expired, or already used mcp_state", "state_ref", LogRef(internalState))
 		http.Error(w, "Authentication request expired or invalid. Please try again.", http.StatusBadRequest)
 		return
 	}
@@ -567,46 +659,18 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		// Generate one-time Authorization Code
-		authCode, err := crypto.GenerateRandomToken("mcp_code_", 32)
-		if err != nil {
-			http.Error(w, "failed to generate authorization code", http.StatusInternalServerError)
+		// The browser's cookie is settled first: whether the MCP client is the only holder of the
+		// Grafana session decides if ending the MCP session may log it out.
+		shared := h.separateMCPSession(w, r, req, grafanaSession, userInfo)
+
+		if !h.issueAuthCode(w, r, req, redirectTarget, grafanaSession, userInfo, shared) {
 			return
 		}
-
-		authCtx := &store.AuthCodeContext{
-			GrafanaSession:      grafanaSession,
-			UserInfo:            userInfo,
-			ClientID:            req.ClientID,
-			RedirectURI:         req.RedirectURI,
-			CodeChallenge:       req.CodeChallenge,
-			CodeChallengeMethod: req.CodeChallengeMethod,
-			ExpiresAt:           time.Now().Add(h.cfg.AuthCodeTTL),
-		}
-
-		// Persist authorization code in distributed store with AuthCodeTTL
-		if err := h.store.SaveAuthCode(r.Context(), authCode, authCtx, h.cfg.AuthCodeTTL); err != nil {
-			h.cfg.Logger.Error("Failed to store authorization code in Redis", "error", err)
-			http.Error(w, "failed to save authorization code", http.StatusInternalServerError)
-			return
-		}
-
-		q := redirectTarget.Query()
-		q.Set("code", authCode)
-		if req.ClientState != "" {
-			q.Set("state", req.ClientState)
-		}
-		redirectTarget.RawQuery = q.Encode()
 
 		h.cfg.Logger.Info("Redirecting browser back to MCP client with authorization code",
-			"redirect_uri", req.RedirectURI,
+			"redirect_uri", BoundedLogValue(req.RedirectURI),
 			"username", userInfo.Login,
 		)
-
-		// Restore original web session cookie to the browser if a distinct session existed prior to MCP login.
-		// This keeps the user's web dashboards active on their original session while the MCP proxy operates
-		// on its dedicated Grafana session stored in Redis.
-		h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo)
 
 		w.Header().Set("Location", redirectTarget.String())
 		w.WriteHeader(http.StatusFound)
@@ -614,7 +678,7 @@ func (h *Handler) HandleCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Restore original web session cookie for direct browser confirmation if applicable
-	h.restoreOriginalBrowserSession(w, r, req, grafanaSession, userInfo)
+	h.separateMCPSession(w, r, req, grafanaSession, userInfo)
 
 	// Direct browser confirmation fallback (XSS sanitized & anti-cache)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -642,11 +706,9 @@ func (h *Handler) HandleToken(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Rate limiting: 120 requests per minute per IP via distributed Redis
-	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
-	if h.tokenLimiter != nil && !h.tokenLimiter.Allow(r.Context(), clientIP) {
-		h.cfg.Logger.Warn("Rate limit exceeded on /mcp/auth/token", "client_ip", clientIP)
-		w.Header().Set("Retry-After", "60")
+	if !h.admitRequest(w, r, h.tokenLimiter, "/mcp/auth/token", func() {
 		sendTokenError(w, http.StatusTooManyRequests, "slow_down", "rate limit exceeded, please try again later")
+	}) {
 		return
 	}
 
@@ -703,8 +765,8 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 	if authCtx.RedirectURI != "" {
 		if redirectURI == "" || authCtx.RedirectURI != redirectURI {
 			h.cfg.Logger.Warn("Token exchange rejected due to redirect_uri mismatch",
-				"expected", authCtx.RedirectURI,
-				"received", redirectURI,
+				"expected", BoundedLogValue(authCtx.RedirectURI),
+				"received", BoundedLogValue(redirectURI),
 			)
 			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "redirect_uri mismatch or missing")
 			return
@@ -714,14 +776,14 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 	// Verify client_id in token request per OAuth 2.1 Section 4.1.3 and CIMD specification (AGENTS.md §2.2)
 	if h.clientVerificationRequired() || authCtx.ClientID != "" {
 		if reqClientID == "" {
-			h.cfg.Logger.Warn("Token exchange rejected: missing client_id parameter", "expected", authCtx.ClientID)
+			h.cfg.Logger.Warn("Token exchange rejected: missing client_id parameter", "expected", BoundedLogValue(authCtx.ClientID))
 			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
 			return
 		}
 		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(authCtx.ClientID)) != 1 {
 			h.cfg.Logger.Warn("Token exchange rejected due to client_id mismatch",
-				"expected", authCtx.ClientID,
-				"received", reqClientID,
+				"expected", BoundedLogValue(authCtx.ClientID),
+				"received", BoundedLogValue(reqClientID),
 			)
 			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 			return
@@ -729,8 +791,8 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 	} else if reqClientID != "" {
 		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(authCtx.ClientID)) != 1 {
 			h.cfg.Logger.Warn("Token exchange rejected due to client_id mismatch",
-				"expected", authCtx.ClientID,
-				"received", reqClientID,
+				"expected", BoundedLogValue(authCtx.ClientID),
+				"received", BoundedLogValue(reqClientID),
 			)
 			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
 			return
@@ -756,7 +818,14 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		return
 	}
 
-	expiresAt := time.Now().Add(h.cfg.SessionTTL)
+	familyID, err := crypto.GenerateRandomToken("mcp_fam_", 32)
+	if err != nil {
+		sendTokenError(w, http.StatusInternalServerError, "server_error", "failed to generate token family")
+		return
+	}
+
+	accessTTL := h.accessTokenTTL()
+	issuedAt := time.Now()
 	sessionData := &store.SessionData{
 		UserID:               fmt.Sprintf("%d", authCtx.UserInfo.ID),
 		Username:             authCtx.UserInfo.Login,
@@ -766,150 +835,53 @@ func (h *Handler) handleAuthorizationCodeGrant(w http.ResponseWriter, r *http.Re
 		AccessToken:          accessToken,
 		RefreshToken:         refreshToken,
 		SharedBrowserSession: authCtx.SharedBrowserSession,
+		FamilyID:             familyID,
 		UserClaims: map[string]interface{}{
 			"org_id": authCtx.UserInfo.OrgID,
 			"name":   authCtx.UserInfo.Name,
 		},
-		CreatedAt: time.Now(),
-		ExpiresAt: expiresAt,
+		CreatedAt:       issuedAt,
+		IssuedAt:        issuedAt,
+		FamilyStartedAt: issuedAt,
+		ExpiresAt:       issuedAt.Add(accessTTL),
 	}
+	refreshTTL := h.refreshTokenTTL(issuedAt, issuedAt)
 
-	// Encrypt and persist session under access token (SessionTTL e.g. 2 hours)
-	if err := h.store.SaveSession(r.Context(), accessToken, sessionData, h.cfg.SessionTTL); err != nil {
-		h.cfg.Logger.Error("failed to save session to store", "error", err)
+	// Tokens are handed out only when every record exists: refresh and reuse detection need the family,
+	// the sessions are what the tokens name. A failure removes what was written before it.
+	family := store.TokenFamily{AccessToken: accessToken, RefreshToken: refreshToken}
+	fail := func(what string, err error, undo ...func(context.Context)) {
+		h.cfg.Logger.Error("failed to save "+what+" to store", "error", err)
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), endSessionStoreTimeout)
+		defer cancel()
+		for _, u := range undo {
+			u(cleanup)
+		}
 		sendTokenError(w, http.StatusInternalServerError, "server_error", "store error")
+	}
+	dropFamily := func(ctx context.Context) { _, _ = h.store.TakeTokenFamily(ctx, familyID) }
+	dropAccessSession := func(ctx context.Context) { _ = h.store.DeleteSession(ctx, accessToken) }
+
+	if err := h.store.SaveTokenFamily(r.Context(), familyID, family, refreshTTL); err != nil {
+		fail("token family", err)
 		return
 	}
-
+	// Encrypt and persist session under access token (SessionTTL e.g. 2 hours)
+	if err := h.store.SaveSession(r.Context(), accessToken, sessionData, accessTTL); err != nil {
+		fail("session", err, dropFamily)
+		return
+	}
 	// Encrypt and persist session under refresh token (RefreshTTL e.g. 30 days) to decouple refresh from access token expiry
-	if err := h.store.SaveRefreshTokenSession(r.Context(), refreshToken, sessionData, h.cfg.RefreshTTL); err != nil {
-		h.cfg.Logger.Error("failed to save refresh token session to store", "error", err)
+	if err := h.store.SaveRefreshTokenSession(r.Context(), refreshToken, sessionData, refreshTTL); err != nil {
+		fail("refresh token session", err, dropAccessSession, dropFamily)
+		return
 	}
 
 	h.cfg.Logger.Info("Issued MCP access token via Authorization Code Grant with PKCE",
 		"username", authCtx.UserInfo.Login,
 	)
 
-	// Set required RFC 6749 Section 5.1 anti-caching headers
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	resp := map[string]any{
-		"access_token": accessToken,
-		"token_type":   "Bearer",
-		"expires_in":   int64(h.cfg.SessionTTL.Seconds()),
-		"scope":        "mcp",
-	}
-	if refreshToken != "" {
-		resp["refresh_token"] = refreshToken
-	}
-	_ = json.NewEncoder(w).Encode(resp)
-}
-
-// handleRefreshTokenGrant issues a new access token using an existing refresh token with atomic single-use rotation and active Grafana session verification.
-func (h *Handler) handleRefreshTokenGrant(w http.ResponseWriter, r *http.Request) {
-	refreshToken := r.FormValue("refresh_token")
-	if refreshToken == "" {
-		sendTokenError(w, http.StatusBadRequest, "invalid_request", "missing refresh_token parameter")
-		return
-	}
-
-	reqClientID := r.FormValue("client_id")
-	if h.clientVerificationRequired() && reqClientID == "" {
-		sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
-		return
-	}
-	// Reject unresolvable clients before the refresh token is consumed
-	if h.rejectInadmissibleClient(w, reqClientID) {
-		return
-	}
-
-	// Atomically retrieve and delete the refresh session using Lua script (eliminates race condition & enforces single-use)
-	session, err := h.store.GetAndDeleteRefreshSession(r.Context(), refreshToken)
-	if err != nil {
-		sendTokenError(w, http.StatusBadRequest, "invalid_grant", "refresh token is invalid, expired, or already used")
-		return
-	}
-
-	// Verify client_id binding per OAuth 2.1 Section 4.3.2 and CIMD specification
-	if h.clientVerificationRequired() || session.ClientID != "" {
-		if reqClientID == "" {
-			sendTokenError(w, http.StatusBadRequest, "invalid_client", "client_id parameter is required")
-			return
-		}
-		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(session.ClientID)) != 1 {
-			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
-			return
-		}
-	} else if reqClientID != "" {
-		if subtle.ConstantTimeCompare([]byte(reqClientID), []byte(session.ClientID)) != 1 {
-			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "client_id mismatch")
-			return
-		}
-	}
-
-	// Active upstream session verification & rotation: Attempt to rotate the Grafana session to extend its inactive lifetime
-	rotatedSession, rotErr := RotateGrafanaSession(r.Context(), h.cfg.GrafanaURL, session.GrafanaSession, h.cfg.HTTPClient)
-	if rotErr != nil {
-		if errors.Is(rotErr, ErrGrafanaSessionInvalid) {
-			h.cfg.Logger.Warn("Refresh token rejected: upstream Grafana session expired or revoked", "error", rotErr)
-			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "associated Grafana session has expired or was revoked")
-			return
-		}
-		// If rotation encountered an unexpected error (e.g. endpoint not found on older Grafana), fall back to verifying user
-		if _, uErr := h.fetchGrafanaUser(r.Context(), session.GrafanaSession); uErr != nil {
-			h.cfg.Logger.Warn("Refresh token rejected: upstream Grafana session expired or revoked", "error", uErr)
-			sendTokenError(w, http.StatusBadRequest, "invalid_grant", "associated Grafana session has expired or was revoked")
-			return
-		}
-	} else if rotatedSession != "" {
-		session.GrafanaSession = rotatedSession
-		session.LastRotatedAt = time.Now()
-	}
-
-	newAccessToken, err := crypto.GenerateRandomToken("mcp_at_", 32)
-	if err != nil {
-		sendTokenError(w, http.StatusInternalServerError, "server_error", "failed to generate access token")
-		return
-	}
-
-	newRefreshToken, err := crypto.GenerateRandomToken("mcp_rt_", 32)
-	if err != nil {
-		sendTokenError(w, http.StatusInternalServerError, "server_error", "failed to generate refresh token")
-		return
-	}
-
-	session.ExpiresAt = time.Now().Add(h.cfg.SessionTTL)
-	session.AccessToken = newAccessToken
-	session.RefreshToken = newRefreshToken
-
-	// Save new access token session (SessionTTL)
-	if err := h.store.SaveSession(r.Context(), newAccessToken, session, h.cfg.SessionTTL); err != nil {
-		sendTokenError(w, http.StatusInternalServerError, "server_error", "store error")
-		return
-	}
-
-	// Save new refresh token session (RefreshTTL)
-	if err := h.store.SaveRefreshTokenSession(r.Context(), newRefreshToken, session, h.cfg.RefreshTTL); err != nil {
-		h.cfg.Logger.Error("failed to save rotated refresh token session", "error", err)
-	}
-
-	// RFC 6749 Section 5.1 anti-caching headers
-	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "no-store")
-	w.Header().Set("Pragma", "no-cache")
-	w.WriteHeader(http.StatusOK)
-	resp := map[string]any{
-		"access_token": newAccessToken,
-		"token_type":   "Bearer",
-		"expires_in":   int64(h.cfg.SessionTTL.Seconds()),
-		"scope":        "mcp",
-	}
-	if newRefreshToken != "" {
-		resp["refresh_token"] = newRefreshToken
-	}
-	_ = json.NewEncoder(w).Encode(resp)
+	writeTokenResponse(w, accessToken, refreshToken, accessTTL)
 }
 
 // HandleHealth returns 200 OK.
@@ -930,11 +902,9 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Rate limiting: 60 requests per minute per IP via distributed Redis
-	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
-	if h.tokenLimiter != nil && !h.tokenLimiter.Allow(r.Context(), clientIP) {
-		h.cfg.Logger.Warn("Rate limit exceeded on /mcp/auth/revoke", "client_ip", clientIP)
-		w.Header().Set("Retry-After", "60")
+	if !h.admitRequest(w, r, h.tokenLimiter, "/mcp/auth/revoke", func() {
 		sendTokenError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "too many revocation requests, please try again later")
+	}) {
 		return
 	}
 
@@ -1020,6 +990,18 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A refresh token that was already exchanged still names its login: revoking it revokes the tokens
+	// that replaced it (RFC 7009 Section 2.1), subject to the same client binding check below.
+	if session == nil {
+		if used, err := h.store.GetUsedRefreshToken(r.Context(), token); err == nil {
+			if family, err := h.store.GetTokenFamily(r.Context(), used.FamilyID); err == nil {
+				if current, err := h.store.GetRefreshSession(r.Context(), family.RefreshToken); err == nil {
+					session, token, isRefreshToken = current, family.RefreshToken, true
+				}
+			}
+		}
+	}
+
 	// RFC 7009 Section 2.2: If the token is invalid or already revoked, respond with 200 OK
 	if session == nil {
 		if missingRequiredClientID {
@@ -1065,6 +1047,9 @@ func (h *Handler) HandleRevoke(w http.ResponseWriter, r *http.Request) {
 		_ = h.store.DeleteRefreshToken(r.Context(), token)
 		if session.AccessToken != "" {
 			_ = h.store.DeleteSession(r.Context(), session.AccessToken)
+		}
+		if session.FamilyID != "" {
+			_, _ = h.store.TakeTokenFamily(r.Context(), session.FamilyID)
 		}
 	}
 
@@ -1114,9 +1099,12 @@ func (h *Handler) fetchGrafanaUser(ctx context.Context, grafanaSession string) (
 	// Bound response reader to 1MB to prevent memory exhaustion
 	boundedBody := io.LimitReader(resp.Body, 1<<20)
 
+	// The body is not included in the error: it is upstream content that would end up in logs.
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || (resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		return nil, fmt.Errorf("%w: grafana returned status %d", ErrGrafanaSessionInvalid, resp.StatusCode)
+	}
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(boundedBody)
-		return nil, fmt.Errorf("grafana returned status %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("grafana returned status %d", resp.StatusCode)
 	}
 
 	var user store.GrafanaUser
@@ -1254,20 +1242,23 @@ func (h *Handler) Close() {
 	if h.tokenLimiter != nil {
 		h.tokenLimiter.Close()
 	}
+	if h.consentLimiter != nil {
+		h.consentLimiter.Close()
+	}
 }
 
-func (h *Handler) validateCIMD(ctx context.Context, clientID, redirectURI string) error {
+func (h *Handler) validateCIMD(ctx context.Context, clientID, redirectURI string) (*cimd.Document, error) {
 	if h.cimdFetcher == nil {
-		return fmt.Errorf("CIMD fetcher not initialized")
+		return nil, fmt.Errorf("CIMD fetcher not initialized")
 	}
 	doc, err := h.cimdFetcher.Fetch(ctx, clientID)
 	if err != nil {
-		return fmt.Errorf("failed to fetch client metadata: %w", err)
+		return nil, fmt.Errorf("failed to fetch client metadata: %w", err)
 	}
 	if !cimd.ValidateRedirectURI(doc, redirectURI) {
-		return fmt.Errorf("redirect_uri %q is not authorized in client metadata document", redirectURI)
+		return nil, fmt.Errorf("redirect_uri %q is not authorized in client metadata document", redirectURI)
 	}
-	return nil
+	return doc, nil
 }
 
 func extractBearerToken(header string) string {

@@ -33,7 +33,8 @@ func ownsDedicatedGrafanaSession(grafanaURL string, session *store.SessionData) 
 	return session != nil && session.GrafanaSession != "" && grafanaURL != "" && !session.SharedBrowserSession
 }
 
-// deleteAccessSession deletes the session stored under accessToken and its linked refresh token.
+// deleteAccessSession deletes the session stored under accessToken, its linked refresh token and its
+// token family.
 func deleteAccessSession(ctx context.Context, st store.SessionStore, accessToken string, session *store.SessionData) error {
 	var errs []error
 	if err := st.DeleteSession(ctx, accessToken); err != nil {
@@ -44,7 +45,36 @@ func deleteAccessSession(ctx context.Context, st store.SessionStore, accessToken
 			errs = append(errs, err)
 		}
 	}
+	if session != nil && session.FamilyID != "" {
+		if _, err := st.TakeTokenFamily(ctx, session.FamilyID); err != nil && !errors.Is(err, store.ErrTokenFamilyNotFound) {
+			errs = append(errs, err)
+		}
+	}
 	return errors.Join(errs...)
+}
+
+// revokeTokenFamily ends every token of a login. The family is removed first, so a refresh running at
+// the same time cannot extend it. Its dedicated Grafana session is logged out; a shared browser session
+// is left alone.
+func revokeTokenFamily(ctx context.Context, st store.SessionStore, familyID, grafanaURL string, client *http.Client, logger *slog.Logger) error {
+	family, err := st.TakeTokenFamily(ctx, familyID)
+	if errors.Is(err, store.ErrTokenFamilyNotFound) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+
+	session, err := st.GetAndDeleteRefreshSession(ctx, family.RefreshToken)
+	if err != nil {
+		session, _ = st.GetSession(ctx, family.AccessToken)
+	}
+	if err := st.DeleteSession(ctx, family.AccessToken); err != nil {
+		return err
+	}
+	if _, err := LogoutDedicatedGrafanaSession(ctx, grafanaURL, session, client); err != nil {
+		logger.Warn("Failed to log out upstream Grafana session of a revoked token family", "error", err, "username", session.Username)
+	}
+	return nil
 }
 
 // EndSession ends the MCP session stored under accessToken the way RFC 7009 revocation does. It

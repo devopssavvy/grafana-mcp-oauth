@@ -53,7 +53,7 @@ flowchart TD
     end
 
     subgraph MCPTier["MCP Processing Tier"]
-        StockMCP["stock grafana/mcp-grafana:latest<br/>(GRAFANA_FORWARD_HEADERS=Cookie)"]
+        StockMCP["stock grafana/mcp-grafana (Streamable HTTP)<br/>(GRAFANA_FORWARD_HEADERS=Cookie)"]
     end
 
     subgraph GrafanaTier["Grafana & Data Tier"]
@@ -130,36 +130,39 @@ sequenceDiagram
     Dev->>Envoy: 1. Access /mcp/auth/login?client_id=https://.../client.json&redirect_uri=... (PKCE S256)
     Envoy->>Gateway: 2. Proxy to grafana-mcp-oauth
     Note over Gateway: CIMD Enforcement: Validate HTTPS client_id, Safe Outbound Fetch (SSRF Filter & DNS Pinning), Verify redirect_uri per RFC 8252
-    Gateway-->>Dev: 3. HTTP 302 Redirect to /login/generic_oauth?redirect=/mcp/auth/callback
-    Dev->>Grafana: 4. Open Grafana SSO login page (IdP authentication)
-    Grafana->>Grafana: 5. Exchange OAuth code with IdP -> store tokens in user_auth -> issue grafana_session
-    Grafana-->>Dev: 6. Set-Cookie: grafana_session=... and 302 Redirect to /mcp/auth/callback
-    Dev->>Envoy: 7. Send /mcp/auth/callback request with grafana_session Cookie
-    Envoy->>Gateway: 8. Proxy callback to grafana-mcp-oauth
-    Gateway->>Grafana: 9. GET /api/user (verify session & fetch user profile)
-    Grafana-->>Gateway: 10. User profile (ID, username, email)
-    Gateway->>Gateway: 11. Generate single-use authorization code (5-min TTL)
-    Gateway->>Redis: 12. Store auth code linked to grafana_session
-    Gateway-->>Dev: 13. Redirect to Coding Agent loopback with authorization code
-    Dev->>Envoy: 14. POST /mcp/auth/token (code + code_verifier)
-    Envoy->>Gateway: 15. Proxy token request to grafana-mcp-oauth
-    Gateway->>Gateway: 16. Verify PKCE S256 and issue mcp_access_token & mcp_refresh_token
-    Gateway->>Redis: 17. Encrypt session (XChaCha20-Poly1305) & store under HMAC-SHA3-512 Key
-    Gateway-->>Dev: 18. Return tokens JSON (mcp_access_token & mcp_refresh_token)
+    Gateway-->>Dev: 3. Consent page naming the client and redirect URI
+    Dev->>Envoy: 4. POST /mcp/auth/consent (Approve)
+    Envoy->>Gateway: 5. Proxy consent submission to grafana-mcp-oauth
+    Gateway-->>Dev: 6. Continue to /login/generic_oauth?redirect=/mcp/auth/callback
+    Dev->>Grafana: 7. Open Grafana SSO login page (IdP authentication)
+    Grafana->>Grafana: 8. Exchange OAuth code with IdP -> store tokens in user_auth -> issue grafana_session
+    Grafana-->>Dev: 9. Set-Cookie: grafana_session=... and 302 Redirect to /mcp/auth/callback
+    Dev->>Envoy: 10. Send /mcp/auth/callback request with grafana_session Cookie
+    Envoy->>Gateway: 11. Proxy callback to grafana-mcp-oauth
+    Gateway->>Grafana: 12. GET /api/user (verify session & fetch user profile)
+    Grafana-->>Gateway: 13. User profile (ID, username, email)
+    Gateway->>Gateway: 14. Generate single-use authorization code (60-second TTL by default)
+    Gateway->>Redis: 15. Store auth code linked to grafana_session
+    Gateway-->>Dev: 16. Redirect to Coding Agent loopback with authorization code
+    Dev->>Envoy: 17. POST /mcp/auth/token (code + code_verifier)
+    Envoy->>Gateway: 18. Proxy token request to grafana-mcp-oauth
+    Gateway->>Gateway: 19. Verify PKCE S256 and issue mcp_access_token & mcp_refresh_token
+    Gateway->>Redis: 20. Encrypt session (XChaCha20-Poly1305) & store under HMAC-SHA3-512 Key
+    Gateway-->>Dev: 21. Return tokens JSON (mcp_access_token & mcp_refresh_token)
 
     Note over Dev,DS: Phase 2: Coding Agent MCP Tool Execution
-    Dev->>Envoy: 19. Call MCP Tool (POST /mcp/query, Header: "Authorization: Bearer mcp_at_...")
-    Envoy->>Gateway: 20. gRPC ext_authz Check()
-    Gateway->>Redis: 21. Lookup HMAC-SHA3-512(mcp_token) Key & Decrypt payload
-    Gateway-->>Envoy: 22. CheckResponse OK + Mutate Header (Add Cookie: grafana_session, Strip Authorization)
-    Envoy->>MCP: 23. Forward request to mcp-grafana (carrying user's Cookie)
-    MCP->>Grafana: 24. Call Grafana API with grafana_session Cookie
-    Grafana->>Grafana: 25. Lookup user's OAuth token from user_auth table
-    Grafana->>DS: 26. Forward query with header "Authorization: Bearer user_oauth_token"
-    DS-->>Grafana: 27. Data RBAC-filtered accurately by OAuth claims
-    Grafana-->>MCP: 28. Query result
-    MCP-->>Envoy: 29. MCP Response
-    Envoy-->>Dev: 30. Return result to Coding Agent
+    Dev->>Envoy: 22. Call MCP Tool (POST /mcp/query, Header: "Authorization: Bearer mcp_at_...")
+    Envoy->>Gateway: 23. gRPC ext_authz Check()
+    Gateway->>Redis: 24. Lookup HMAC-SHA3-512(mcp_token) Key & Decrypt payload
+    Gateway-->>Envoy: 25. CheckResponse OK + Mutate Header (Add Cookie: grafana_session, Strip Authorization)
+    Envoy->>MCP: 26. Forward request to mcp-grafana (carrying user's Cookie)
+    MCP->>Grafana: 27. Call Grafana API with grafana_session Cookie
+    Grafana->>Grafana: 28. Lookup user's OAuth token from user_auth table
+    Grafana->>DS: 29. Forward query with header "Authorization: Bearer user_oauth_token"
+    DS-->>Grafana: 30. Data RBAC-filtered accurately by OAuth claims
+    Grafana-->>MCP: 31. Query result
+    MCP-->>Envoy: 32. MCP Response
+    Envoy-->>Dev: 33. Return result to Coding Agent
 ```
 
 ### 3.2. Architecture B: Direct Sidecar Proxy Mode (`MODE=proxy`) Sequence
@@ -176,35 +179,38 @@ sequenceDiagram
 
     Note over Dev,Grafana: Phase 1: User Login & Session Harvesting
     Dev->>Gateway: 1. Access /mcp/auth/login?redirect_uri=... (PKCE S256)
-    Gateway->>Redis: 2. Store pending auth state with PKCE code_challenge
-    Gateway-->>Dev: 3. HTTP 302 Redirect to /login/generic_oauth?redirect=/mcp/auth/callback
-    Dev->>Grafana: 4. Open Grafana SSO login page (IdP authentication)
-    Grafana->>Grafana: 5. Exchange OAuth code with IdP, store tokens in user_auth, issue grafana_session
-    Grafana-->>Dev: 6. Set-Cookie: grafana_session=... and 302 Redirect to /mcp/auth/callback
-    Dev->>Gateway: 7. Send /mcp/auth/callback request with grafana_session Cookie
-    Gateway->>Grafana: 8. GET /api/user (verify session & fetch user profile)
-    Grafana-->>Gateway: 9. User profile (ID, username, email)
-    Gateway->>Redis: 10. Store single-use authorization code (5-min TTL)
-    Gateway-->>Dev: 11. 302 Redirect to Agent loopback with authorization code
-    Dev->>Gateway: 12. POST /mcp/auth/token (code + code_verifier)
-    Gateway->>Gateway: 13. Verify PKCE S256 and issue mcp_access_token & mcp_refresh_token
-    Gateway->>Redis: 14. Encrypt session (XChaCha20-Poly1305) & store under HMAC-SHA3-512(token)
-    Gateway-->>Dev: 15. Return tokens JSON (mcp_access_token, mcp_refresh_token)
+    Gateway->>Redis: 2. Store the authorization request awaiting consent
+    Gateway-->>Dev: 3. Consent page naming the client and redirect URI
+    Dev->>Gateway: 4. POST /mcp/auth/consent (Approve)
+    Gateway->>Redis: 5. Consume the request, store pending auth state with PKCE code_challenge
+    Gateway-->>Dev: 6. Continue to /login/generic_oauth?redirect=/mcp/auth/callback
+    Dev->>Grafana: 7. Open Grafana SSO login page (IdP authentication)
+    Grafana->>Grafana: 8. Exchange OAuth code with IdP, store tokens in user_auth, issue grafana_session
+    Grafana-->>Dev: 9. Set-Cookie: grafana_session=... and 302 Redirect to /mcp/auth/callback
+    Dev->>Gateway: 10. Send /mcp/auth/callback request with grafana_session Cookie
+    Gateway->>Grafana: 11. GET /api/user (verify session & fetch user profile)
+    Grafana-->>Gateway: 12. User profile (ID, username, email)
+    Gateway->>Redis: 13. Store single-use authorization code (60-second TTL by default)
+    Gateway-->>Dev: 14. 302 Redirect to Agent loopback with authorization code
+    Dev->>Gateway: 15. POST /mcp/auth/token (code + code_verifier)
+    Gateway->>Gateway: 16. Verify PKCE S256 and issue mcp_access_token & mcp_refresh_token
+    Gateway->>Redis: 17. Encrypt session (XChaCha20-Poly1305) & store under HMAC-SHA3-512(token)
+    Gateway-->>Dev: 18. Return tokens JSON (mcp_access_token, mcp_refresh_token)
 
     Note over Dev,DS: Phase 2: Coding Agent MCP Tool Execution
-    Dev->>Gateway: 16. Call MCP Tool (POST /mcp/query or SSE /mcp/sse with Bearer token)
-    Gateway->>Gateway: 17. Extract Bearer token from Authorization header
-    Gateway->>Redis: 18. Lookup HMAC-SHA3-512(mcp_token) & decrypt session payload
-    Redis-->>Gateway: 19. Decrypted session (grafana_session, username)
-    Gateway->>Gateway: 20. Mutate request: strip Authorization, inject Cookie: grafana_session
-    Gateway->>MCP: 21. Reverse proxy HTTP request to upstream TARGET_MCP_URL (:8000)
-    MCP->>Grafana: 22. Call Grafana API with forwarded grafana_session Cookie
-    Grafana->>Grafana: 23. Lookup user OAuth token in user_auth table
-    Grafana->>DS: 24. Forward query with header "Authorization: Bearer user_oauth_token"
-    DS-->>Grafana: 25. Return data filtered by user OAuth claims
-    Grafana-->>MCP: 26. Grafana API query response
-    MCP-->>Gateway: 27. MCP tool response stream
-    Gateway-->>Dev: 28. Stream reverse proxy response back to Coding Agent
+    Dev->>Gateway: 19. Call MCP Tool (POST /mcp/query or SSE /mcp/sse with Bearer token)
+    Gateway->>Gateway: 20. Extract Bearer token from Authorization header
+    Gateway->>Redis: 21. Lookup HMAC-SHA3-512(mcp_token) & decrypt session payload
+    Redis-->>Gateway: 22. Decrypted session (grafana_session, username)
+    Gateway->>Gateway: 23. Mutate request: strip Authorization and client Grafana headers, inject Cookie: grafana_session
+    Gateway->>MCP: 24. Reverse proxy HTTP request to upstream TARGET_MCP_URL (:8000)
+    MCP->>Grafana: 25. Call Grafana API with forwarded grafana_session Cookie
+    Grafana->>Grafana: 26. Lookup user OAuth token in user_auth table
+    Grafana->>DS: 27. Forward query with header "Authorization: Bearer user_oauth_token"
+    DS-->>Grafana: 28. Return data filtered by user OAuth claims
+    Grafana-->>MCP: 29. Grafana API query response
+    MCP-->>Gateway: 30. MCP tool response stream
+    Gateway-->>Dev: 31. Stream reverse proxy response back to Coding Agent
 ```
 
 ---
@@ -231,6 +237,13 @@ The system establishes multi-layered session security to ensure end-to-end prote
 * **Zero-Downtime Dynamic Auto-Reload**: Implements Go's `crypto/tls.Config.GetClientCertificate` callback with thread-safe `KeyPairReloader`. File modification timestamps (`os.Stat`) are checked during TLS handshakes. When certificates or keys are rotated on disk (e.g. by cert-manager or Kubernetes projected volume updates), new connections automatically adopt the updated credentials without requiring a process restart. Disk reads and key parsing occur outside exclusive locks to eliminate contention during handshakes.
 * **Fail-Safe Operation**: If a file read or parse error occurs during cert rotation (e.g., transient half-write or lock), the gateway logs a warning and retains the currently active valid certificate, preventing service degradation.
 
+### 4.4. Token Lifetime, Families and Refresh
+* **Bounded access tokens**: an access session expires at `min(now + SESSION_TTL, issue time + MAX_ACCESS_TOKEN_LIFETIME)`. Use of the session, keepalive rotation and open streams slide it only up to that bound (default 24 hours). The refresh token keeps working, so the client gets a new window without a new login while the Grafana session is alive.
+* **Token families**: all tokens descending from one login share a family. A refresh checks the client binding without consuming anything, takes the rotation lock, renews the Grafana session (which proves it is alive), then swaps the old refresh token for the new one atomically and deletes the replaced access session.
+* **Failure handling**: when Grafana or Redis is unavailable the answer is 503 `temporarily_unavailable` and the refresh token stays valid. Only a session that Grafana itself rejects ends the token.
+* **Refresh lifetime cap**: the family start time is recorded at login (`family_started_at`) and copied by every refresh. A refresh after `MAX_REFRESH_TOKEN_LIFETIME` from that time answers `invalid_grant` and ends the login through the revocation path; the Redis TTL of refresh tokens and the family is the smaller of `REFRESH_TTL_DAYS` and the time left to the cap plus `MAX_ACCESS_TOKEN_LIFETIME`, so a refresh after the cap still finds the login to end. A login without a start time starts its clock at its first refresh.
+* **Reuse detection** (RFC 9700 Section 4.14.2): an exchanged refresh token presented again after a 10-second grace period revokes the whole family.
+
 ---
 
 ## 5. Client Identification: CIMD, Static Client Registry and Stateless DCR
@@ -241,7 +254,7 @@ MCP clients identify themselves through one of three protocols, selected with `O
 - **`dcr`**: the `client_id` comes from an operator-managed static registry (`OAUTH_CLIENTS_FILE`). RFC 7591 Dynamic Client Registration (`POST /mcp/auth/register`) is a stateless facade over that registry: it hands out an existing public `client_id` and never stores a registration.
 - **`unverified`**: any other `client_id`, including an empty one, is accepted without verification, limited to loopback redirects.
 
-"Client verification required" means `unverified` is not enabled. The resolution logic lives in [`pkg/oauth/client_policy.go`](pkg/oauth/client_policy.go) and is applied at login, token and refresh. Revocation never checks admissibility. For a token bound to a `client_id`, it requires that `client_id` and compares it in constant time; a token bound to an empty `client_id` (issued while `unverified` was enabled) is revoked by presenting the token alone. Tokens of a client that was removed from the registry, or whose protocol was disabled, can therefore still be revoked. Removing a client or protocol does not end access tokens already issued: they keep working, with sliding expiry while in use, until they expire or are revoked.
+"Client verification required" means `unverified` is not enabled. The resolution logic lives in [`pkg/oauth/client_policy.go`](pkg/oauth/client_policy.go) and is applied at login, token and refresh. Revocation never checks admissibility. For a token bound to a `client_id`, it requires that `client_id` and compares it in constant time; a token bound to an empty `client_id` (issued while `unverified` was enabled) is revoked by presenting the token alone. Tokens of a client that was removed from the registry, or whose protocol was disabled, can therefore still be revoked. The proxy and ext_authz also check admissibility on every authenticated request: the next use of a removed client's token gets HTTP 401 `invalid_token` and ends that session.
 
 ### 5.1. Client Resolution & Redirect Validation Flow
 
@@ -281,7 +294,7 @@ flowchart TD
 
     CheckDoc --> MatchURI{"redirect_uri authorized in doc.redirect_uris?<br/>(RFC 8252 Dynamic Loopback Port Matching)"}
     MatchURI -->|"No"| RejectURI["HTTP 400 Bad Request (invalid_client)"]
-    MatchURI -->|"Yes"| Proceed["Proceed to Grafana SSO Login (HTTP 302)<br/>Callback re-checks the original redirect_uri"]
+    MatchURI -->|"Yes"| Proceed["Consent page, then on Approve Grafana SSO login<br/>Callback re-checks the original redirect_uri"]
 ```
 
 The token and refresh endpoints run the same resolution (without the redirect and CIMD fetch steps) before any authorization code or refresh token is consumed, so a rejected `client_id` never burns a single-use credential. On the callback, the original `redirect_uri` is re-checked against the current policy before an authorization code is stored; a rejection stores no code and still restores the user's original browser session, which matters while replicas disagree during a registry rollout. When the original session was restored, the dedicated Grafana session minted for the rejected login is logged out upstream (best effort); the original session is never logged out.
@@ -321,7 +334,7 @@ The response always carries `token_endpoint_auth_method: "none"` and never a sec
 
 ## 6. Unified Runtime & Operating Modes
 
-The gateway is built as a single, multi-architecture static binary (`grafana-mcp-oauth`) packaged into a minimal Distroless runtime (`gcr.io/distroless/static-debian12:nonroot`). It supports three distinct modes:
+The gateway is built as a single, multi-architecture static binary (`grafana-mcp-oauth`) packaged into a minimal Distroless runtime (`gcr.io/distroless/static-debian13:nonroot`). It supports three distinct modes:
 
 1. **`proxy` Mode (`--mode=proxy`, default)**:
    - Starts an authenticated reverse proxy directly fronting stock `mcp-grafana` (`TARGET_MCP_URL`).
@@ -330,13 +343,20 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
    - Ideal for Kubernetes sidecar containers or standalone lightweight deployments without Envoy.
 
 2. **`extauthz` Mode (`--mode=extauthz`)**:
-   - Starts the Envoy gRPC external authorization server (`GRPC_PORT`, default `9001`) and HTTP check endpoint (`HTTP_PORT`, default `8081`).
-   - Serves OAuth 2.1 discovery and PKCE endpoints.
+   - Starts the Envoy gRPC external authorization server (`GRPC_PORT`, default `9001`).
+   - Serves OAuth 2.1 discovery and PKCE endpoints on HTTP (`PORT`, default `8081`).
+   - Serves the HTTP check (`/extauthz/check`) only when `EXTAUTHZ_HTTP_PORT` is set, on that separate internal listener: its response carries the Grafana session.
    - Ideal for centralized deployments behind Envoy Gateway, Traefik, or Ingress controllers.
 
 3. **`all` Mode (`--mode=all`)**:
    - Enables both `proxy` and `extauthz` services concurrently in the same process.
    - Ideal for unified deployments, multi-tenant gateways, or local development environments.
+
+### 6.1. Request Path Protections
+- **Client headers**: [`pkg/headers`](pkg/headers/headers.go) names the headers a client must not control (`X-Grafana-*` except `X-Grafana-Org-Id`, and `X-Access-Token`). The proxy removes them before forwarding, including on retries and peer hops, and ext_authz lists them in `headers_to_remove`. The proxy also removes the hop-by-hop headers, and every header the client names in `Connection`, before injecting the session cookie and `X-Forwarded-User`, because the reverse proxy removes Connection-named headers after the injection.
+- **Event streams**: the proxy re-checks the session of every open event stream, at the token's expiry and at least every 30 seconds, and closes the stream and the upstream request once the token is invalid.
+- **Retries**: a request is resent after a backoff only when the upstream answers with a JSON-RPC error (no result) saying the session is still initializing, so a tool result that quotes that text is never executed twice.
+- **Peer forwarding**: off unless `PEER_FORWARDING_ENABLED=true`; disabled, the proxy writes no MCP session pointers to Redis and returns a "session not found" answer unchanged. Enabled, it replays a request only when the upstream issues MCP session IDs and answers "session not found" (not with stock Streamable HTTP `mcp-grafana`). Peers are dialed only on private networks (`PEER_ALLOWED_CIDRS`), without redirects or proxy environment variables, and without the Grafana session cookie. The bearer token travels over the scheme of `INSTANCE_URL` and startup warns when that is plain HTTP; see [Multi-replica Operation and Peer Forwarding](README.md#26-multi-replica-operation-and-peer-forwarding).
 
 ---
 
@@ -362,6 +382,9 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
 │   │   ├── protocols.go            # OAUTH_CLIENT_PROTOCOLS parsing and legacy CIMD_ENFORCEMENT mapping
 │   │   ├── registry.go             # Static client registry (OAUTH_CLIENTS_FILE), redirect and /register matching
 │   │   └── *_test.go               # Protocol, registry validation, and matching unit tests
+│   ├── headers
+│   │   ├── headers.go              # Client headers removed before requests reach mcp-grafana
+│   │   └── headers_test.go         # Header removal tests
 │   ├── config
 │   │   ├── config.go               # Configuration loader supporting MODE, port, client protocol, and CIMD settings
 │   │   └── config_test.go          # Config unit tests
@@ -377,13 +400,19 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
 │   │   ├── server.go               # Envoy gRPC AuthorizationServer & HTTP check endpoint
 │   │   └── server_test.go          # Unit tests for gRPC Check and header mutation
 │   ├── oauth
-│   │   ├── handler.go              # OAuth SSO login, callback, session harvesting, token refresh
+│   │   ├── handler.go              # OAuth SSO login, callback, session harvesting, token and revocation
+│   │   ├── consent.go              # Consent page and its Approve or Deny submission
+│   │   ├── refresh.go              # Refresh token rotation and reuse detection
+│   │   ├── rate_limit.go           # Redis rate limiting and client address resolution
 │   │   ├── client_policy.go        # client_id resolution per protocol and per-client redirect policy
 │   │   ├── register.go             # Stateless RFC 7591 /mcp/auth/register endpoint
 │   │   └── *_test.go               # Unit tests for OAuth flow, client policy, registration, and auto-refresh
 │   ├── proxy
 │   │   ├── proxy.go                # Authenticated HTTP reverse proxy to stock mcp-grafana
-│   │   └── proxy_test.go           # Reverse proxy tests
+│   │   ├── stream.go               # Event stream monitoring and termination
+│   │   ├── upstream.go             # Initialization retry, transport path adaptation, peer forwarding
+│   │   ├── peer.go                 # Network restrictions of the peer client
+│   │   └── *_test.go               # Reverse proxy tests
 │   └── store
 │       ├── store.go                # Redis Session Store interface and Zero-Knowledge encryption
 │       └── store_test.go           # Miniredis unit tests validating security at storage layer
@@ -396,6 +425,8 @@ The gateway is built as a single, multi-architecture static binary (`grafana-mcp
 │       └── gateway-api.yaml        # Kubernetes Gateway API manifests (Envoy Gateway)
 ├── test
 │   ├── e2e_test.go                 # Comprehensive End-to-End integration test suite (both architectures)
+│   ├── e2e_common.py               # Consent approval and credentials shared by the live-stack scripts
+│   ├── test_*_e2e.py               # Live-stack end-to-end scripts
 │   └── real_agent_flow.py          # Python simulation of coding agent PKCE loopback handshake
 ├── Dockerfile                      # Single multi-arch (amd64/arm64) Distroless Dockerfile
 ├── Makefile                        # Multi-arch build and test automation

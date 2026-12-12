@@ -50,13 +50,12 @@ func (h *Handler) HandleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
-	if h.loginLimiter != nil && !h.loginLimiter.Allow(r.Context(), clientIP) {
-		h.cfg.Logger.Warn("Rate limit exceeded on /mcp/auth/register", "client_ip", clientIP)
-		w.Header().Set("Retry-After", "60")
+	if !h.admitRequest(w, r, h.loginLimiter, "/mcp/auth/register", func() {
 		sendTokenError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "too many registration requests, please try again later")
+	}) {
 		return
 	}
+	clientIP := ExtractClientIP(r, h.cfg.TrustedProxies)
 
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "application/json" {

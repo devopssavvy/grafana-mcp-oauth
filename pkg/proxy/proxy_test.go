@@ -23,6 +23,7 @@ type mockStore struct {
 	sessions        map[string]*store.SessionData
 	refreshSessions map[string]*store.SessionData
 	mcpSessions     map[string]string
+	families        map[string]store.TokenFamily
 }
 
 func (m *mockStore) SaveSession(ctx context.Context, token string, s *store.SessionData, ttl time.Duration) error {
@@ -102,6 +103,49 @@ func (m *mockStore) DeleteRefreshToken(ctx context.Context, refreshToken string)
 	defer m.mu.Unlock()
 	delete(m.refreshSessions, refreshToken)
 	return nil
+}
+
+func (m *mockStore) UpdateRefreshGrafanaSession(ctx context.Context, refreshToken, newGrafanaSession string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.refreshSessions[refreshToken]
+	if !ok {
+		return store.ErrInvalidRefreshToken
+	}
+	cp := *s
+	cp.GrafanaSession = newGrafanaSession
+	m.refreshSessions[refreshToken] = &cp
+	return nil
+}
+
+func (m *mockStore) RotateRefreshToken(ctx context.Context, oldRefreshToken, familyID string, family store.TokenFamily, newFamily bool, ttl time.Duration) error {
+	return store.ErrInvalidRefreshToken
+}
+
+func (m *mockStore) GetUsedRefreshToken(ctx context.Context, refreshToken string) (*store.UsedRefreshToken, error) {
+	return nil, store.ErrInvalidRefreshToken
+}
+
+func (m *mockStore) SaveTokenFamily(ctx context.Context, familyID string, family store.TokenFamily, ttl time.Duration) error {
+	return nil
+}
+
+func (m *mockStore) GetTokenFamily(ctx context.Context, familyID string) (*store.TokenFamily, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	f, ok := m.families[familyID]
+	if !ok {
+		return nil, store.ErrTokenFamilyNotFound
+	}
+	return &f, nil
+}
+
+func (m *mockStore) TakeTokenFamily(ctx context.Context, familyID string) (*store.TokenFamily, error) {
+	f, err := m.GetTokenFamily(ctx, familyID)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.families, familyID)
+	return f, err
 }
 
 func (m *mockStore) SavePendingAuth(ctx context.Context, state string, req *store.PendingAuthRequest, ttl time.Duration) error {
@@ -463,8 +507,9 @@ func TestProxy_CrossReplicaPeerForwarding(t *testing.T) {
 	// Create Proxy 1
 	var proxy1Server *httptest.Server
 	p1, err := NewProxy(Config{
-		TargetURL: upstream1.URL,
-		BaseURL:   "http://replica1:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream1.URL,
+		BaseURL:        "http://replica1:8080",
 	}, sharedStore)
 	if err != nil {
 		t.Fatalf("NewProxy 1 failed: %v", err)
@@ -475,9 +520,10 @@ func TestProxy_CrossReplicaPeerForwarding(t *testing.T) {
 
 	// Create Proxy 2
 	p2, err := NewProxy(Config{
-		TargetURL:   upstream2.URL,
-		BaseURL:     "http://replica2:8080",
-		InstanceURL: "http://replica2-internal:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream2.URL,
+		BaseURL:        "http://replica2:8080",
+		InstanceURL:    "http://replica2-internal:8080",
 	}, sharedStore)
 	if err != nil {
 		t.Fatalf("NewProxy 2 failed: %v", err)
@@ -582,17 +628,19 @@ func TestProxy_PeerForwarding_DeadSessionPruning(t *testing.T) {
 	}
 
 	p1, _ := NewProxy(Config{
-		TargetURL: upstream1.URL,
-		BaseURL:   "http://replica1:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream1.URL,
+		BaseURL:        "http://replica1:8080",
 	}, sharedStore)
 	proxy1Server := httptest.NewServer(p1)
 	defer proxy1Server.Close()
 	p1.instanceURL = proxy1Server.URL
 
 	p2, _ := NewProxy(Config{
-		TargetURL:   upstream2.URL,
-		BaseURL:     "http://replica2:8080",
-		InstanceURL: "http://replica2-internal:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream2.URL,
+		BaseURL:        "http://replica2:8080",
+		InstanceURL:    "http://replica2-internal:8080",
 	}, sharedStore)
 	proxy2Server := httptest.NewServer(p2)
 	defer proxy2Server.Close()
@@ -656,7 +704,7 @@ func TestProxy_PathRewrite_MCPToSSE(t *testing.T) {
 	server := httptest.NewServer(p)
 	defer server.Close()
 
-	// 1. GET /mcp -> rewrites to /mcp/sse
+	// 1. GET /mcp -> stays /mcp (the SSE path is only a fallback for a 404)
 	req, _ := http.NewRequest(http.MethodGet, server.URL+"/mcp", nil)
 	req.Header.Set("Authorization", "Bearer valid-token")
 	resp, err := http.DefaultClient.Do(req)
@@ -664,8 +712,8 @@ func TestProxy_PathRewrite_MCPToSSE(t *testing.T) {
 		t.Fatalf("request failed: %v", err)
 	}
 	_ = resp.Body.Close()
-	if receivedPath != "/mcp/sse" {
-		t.Errorf("expected upstream path /mcp/sse, got %s", receivedPath)
+	if receivedPath != "/mcp" {
+		t.Errorf("expected upstream path /mcp, got %s", receivedPath)
 	}
 
 	// 2. POST /mcp/ -> normalizes to /mcp for Streamable HTTP
@@ -777,17 +825,19 @@ func TestProxy_CrossReplicaPeerForwarding_StreamableHTTPHeader(t *testing.T) {
 	}
 
 	p1, _ := NewProxy(Config{
-		TargetURL: upstream1.URL,
-		BaseURL:   "http://replica1:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream1.URL,
+		BaseURL:        "http://replica1:8080",
 	}, sharedStore)
 	proxy1Server := httptest.NewServer(p1)
 	defer proxy1Server.Close()
 	p1.instanceURL = proxy1Server.URL
 
 	p2, _ := NewProxy(Config{
-		TargetURL:   upstream2.URL,
-		BaseURL:     "http://replica2:8080",
-		InstanceURL: "http://replica2-internal:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream2.URL,
+		BaseURL:        "http://replica2:8080",
+		InstanceURL:    "http://replica2-internal:8080",
 	}, sharedStore)
 	proxy2Server := httptest.NewServer(p2)
 	defer proxy2Server.Close()
@@ -842,9 +892,10 @@ func TestProxy_SSEDisconnect_SessionRetainedInStore(t *testing.T) {
 	}
 
 	p, _ := NewProxy(Config{
-		TargetURL:   upstream.URL,
-		BaseURL:     "http://localhost:8080",
-		InstanceURL: "http://localhost:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream.URL,
+		BaseURL:        "http://localhost:8080",
+		InstanceURL:    "http://localhost:8080",
 	}, s)
 	server := httptest.NewServer(p)
 	defer server.Close()
@@ -894,9 +945,10 @@ func TestProxy_PeerForwarding_BlockedMetadataIPs(t *testing.T) {
 	defer upstream.Close()
 
 	p, err := NewProxy(Config{
-		TargetURL:   upstream.URL,
-		BaseURL:     "http://localhost:8080",
-		InstanceURL: "http://localhost:8080",
+		PeerForwarding: true,
+		TargetURL:      upstream.URL,
+		BaseURL:        "http://localhost:8080",
+		InstanceURL:    "http://localhost:8080",
 	}, s)
 	if err != nil {
 		t.Fatalf("failed to create proxy: %v", err)

@@ -46,6 +46,8 @@ import threading
 import urllib.parse
 import requests
 
+from e2e_common import grafana_admin_password, login_and_approve
+
 ENVOY_BASE_URL = "http://localhost:8080"
 MCP_ENDPOINT = f"{ENVOY_BASE_URL}/mcp"
 REVOKE_ENDPOINT = f"{ENVOY_BASE_URL}/mcp/auth/revoke"
@@ -92,8 +94,9 @@ class CallbackServer:
         return self.code
 
 
-def login_grafana(username="admin", password="admin"):
+def login_grafana(username="admin", password=None):
     """Logs into real Grafana via Envoy Gateway and returns requests.Session and grafana_session cookie."""
+    password = password or grafana_admin_password()
     s = requests.Session()
     resp = s.post(
         f"{ENVOY_BASE_URL}/login",
@@ -136,7 +139,7 @@ def perform_oauth_pkce(user_session, client_id="real-grafana-test-client"):
         "state": state,
     })
     auth_url = f"{ENVOY_BASE_URL}/mcp/auth/login?{auth_query}"
-    auth_resp = user_session.get(auth_url, allow_redirects=True, timeout=10)
+    login_and_approve(user_session, auth_url)
 
     code = cb.wait_code(timeout=10)
     if not code:
@@ -204,12 +207,12 @@ def run_suite_upstream_expiry():
 
     print("\n[Suite 1 - Step 1] Logging into real Grafana...")
     session, grafana_session = login_grafana()
-    print(f"[+] Logged into Grafana. Session cookie: {grafana_session[:8]}...")
+    print(f"[+] Logged into Grafana (session cookie length {len(grafana_session)})")
 
     print("\n[Suite 1 - Step 2] Performing OAuth 2.1 PKCE Flow...")
     access_token, refresh_token = perform_oauth_pkce(session)
-    print(f"[+] Acquired Access Token: {access_token[:16]}...")
-    print(f"[+] Acquired Refresh Token: {refresh_token[:16]}...")
+    print(f"[+] Acquired access token (length {len(access_token)})")
+    print(f"[+] Acquired refresh token (length {len(refresh_token)})")
 
     print("\n[Suite 1 - Step 3] Executing normal MCP tool call...")
     st_code, body = execute_mcp_tool(access_token)
@@ -298,8 +301,8 @@ def run_suite_client_side_revocation_access_token():
     print("\n[Suite 2 - Step 1] Authenticating and obtaining fresh MCP tokens...")
     session, grafana_session = login_grafana()
     access_token, refresh_token = perform_oauth_pkce(session)
-    print(f"[+] Fresh Access Token: {access_token[:16]}...")
-    print(f"[+] Fresh Refresh Token: {refresh_token[:16]}...")
+    print(f"[+] Fresh access token (length {len(access_token)})")
+    print(f"[+] Fresh refresh token (length {len(refresh_token)})")
 
     print("\n[Suite 2 - Step 2] Verifying MCP tools operational prior to revocation...")
     st_code, _ = execute_mcp_tool(access_token)
@@ -390,8 +393,8 @@ def run_suite_client_side_revocation_refresh_token():
     print("\n[Suite 3 - Step 1] Authenticating and obtaining fresh MCP tokens...")
     session, grafana_session = login_grafana()
     access_token, refresh_token = perform_oauth_pkce(session)
-    print(f"[+] Fresh Access Token: {access_token[:16]}...")
-    print(f"[+] Fresh Refresh Token: {refresh_token[:16]}...")
+    print(f"[+] Fresh access token (length {len(access_token)})")
+    print(f"[+] Fresh refresh token (length {len(refresh_token)})")
 
     print("\n[Suite 3 - Step 2] Revoking refresh token directly (POST /mcp/auth/revoke)...")
     revoke_resp = requests.post(

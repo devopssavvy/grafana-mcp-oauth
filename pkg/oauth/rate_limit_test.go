@@ -12,8 +12,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/config"
 	"grafana-mcp-oauth/pkg/oauth"
+	"grafana-mcp-oauth/pkg/store"
 )
 
 func TestExtractClientIP_UntrustedDefault(t *testing.T) {
@@ -44,7 +46,7 @@ func TestExtractClientIP_WithTrustedProxies(t *testing.T) {
 		assert.Equal(t, "192.168.1.50", ip)
 	})
 
-	t.Run("trusted IPv4 proxy uses leftmost XFF client IP", func(t *testing.T) {
+	t.Run("trusted IPv4 proxy skips trusted hops from the right", func(t *testing.T) {
 		req := httptest.NewRequest(http.MethodGet, "/mcp/auth/login", nil)
 		req.RemoteAddr = "10.0.1.1:12345"
 		req.Header.Set("X-Forwarded-For", "203.0.113.77, 10.0.0.2")
@@ -69,6 +71,23 @@ func TestExtractClientIP_WithTrustedProxies(t *testing.T) {
 
 		ip := oauth.ExtractClientIP(req, trusted)
 		assert.Equal(t, "10.0.1.1", ip)
+	})
+
+	t.Run("client-supplied hops left of the real client are ignored", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/mcp/auth/login", nil)
+		req.RemoteAddr = "10.0.1.1:12345"
+		req.Header.Add("X-Forwarded-For", "198.51.100.99")
+		req.Header.Add("X-Forwarded-For", "203.0.113.7, 10.0.0.2")
+
+		assert.Equal(t, "203.0.113.7", oauth.ExtractClientIP(req, trusted))
+	})
+
+	t.Run("hop with a port", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/mcp/auth/login", nil)
+		req.RemoteAddr = "10.0.1.1:12345"
+		req.Header.Set("X-Forwarded-For", "203.0.113.7:55000")
+
+		assert.Equal(t, "203.0.113.7", oauth.ExtractClientIP(req, trusted))
 	})
 
 	t.Run("trusted IPv6 proxy loopback", func(t *testing.T) {
@@ -116,7 +135,38 @@ func TestRedisRateLimiter_DistributedSynchronization(t *testing.T) {
 	assert.True(t, replica1.Allow(ctx, clientIP), "request after window expiration should be allowed")
 }
 
-func TestRedisRateLimiter_FailOpenOnNilClient(t *testing.T) {
+func TestRedisRateLimiter_FailsClosedWithoutRedis(t *testing.T) {
 	limiter := oauth.NewRedisRateLimiter(nil, "mcp:ratelimit:nil", 10, time.Minute, nil)
-	assert.True(t, limiter.Allow(context.Background(), "192.0.2.5"), "nil redis client should fail open")
+	assert.False(t, limiter.Allow(context.Background(), "192.0.2.5"), "no redis client must fail closed")
+
+	mr := miniredis.RunT(t)
+	down := oauth.NewRedisRateLimiter(redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1}), "p", 10, time.Minute, nil)
+	mr.Close()
+	allowed, err := down.Check(context.Background(), "192.0.2.5")
+	assert.Error(t, err)
+	assert.False(t, allowed)
+}
+
+func TestHandler_RateLimitUnavailableRejectsRequests(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+	st, err := store.NewRedisSessionStore(rdb, nil)
+	require.NoError(t, err)
+	h := oauth.NewHandler(oauth.Config{ClientProtocols: clients.Protocols{DCR: true}}, st)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	mr.Close()
+
+	for _, target := range []struct{ method, path string }{
+		{http.MethodGet, "/mcp/auth/login"},
+		{http.MethodPost, "/mcp/auth/token"},
+		{http.MethodPost, "/mcp/auth/revoke"},
+		{http.MethodPost, "/mcp/auth/register"},
+		{http.MethodPost, "/mcp/auth/consent"},
+	} {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest(target.method, target.path, nil))
+		assert.Equal(t, http.StatusServiceUnavailable, w.Code, target.path)
+		assert.Contains(t, w.Body.String(), "temporarily_unavailable", target.path)
+	}
 }

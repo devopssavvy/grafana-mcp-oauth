@@ -6,11 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -348,10 +350,12 @@ func TestE2E_FullSystemIntegration(t *testing.T) {
 		require.NoError(t, err)
 		defer loginResp.Body.Close()
 
-		require.Equal(t, http.StatusFound, loginResp.StatusCode)
+		// The user is shown the client and redirect URI, and approves
+		require.Equal(t, http.StatusOK, loginResp.StatusCode)
+		grafanaLogin, approvedCookies := approveConsent(t, gatewayURL, loginResp, "Cursor MCP Agent", localAgentServer.URL)
 
 		// Extract mcp_state from Grafana login redirect
-		locParsed, err := url.Parse(loginResp.Header.Get("Location"))
+		locParsed, err := url.Parse(grafanaLogin)
 		require.NoError(t, err)
 		redirectParam := locParsed.Query().Get("redirect")
 		cbParsed, err := url.Parse(redirectParam)
@@ -362,7 +366,7 @@ func TestE2E_FullSystemIntegration(t *testing.T) {
 		// 4. Browser authenticates with Grafana SSO and redirects to callback with session cookie and CSRF state cookie
 		callbackReq, err := http.NewRequest(http.MethodGet, gatewayURL+"/mcp/auth/callback?mcp_state="+mcpState, nil)
 		require.NoError(t, err)
-		for _, c := range loginResp.Cookies() {
+		for _, c := range approvedCookies {
 			if c.Name == "mcp_auth_state" {
 				callbackReq.AddCookie(c)
 			}
@@ -574,11 +578,12 @@ func TestE2E_UnifiedProxyServer(t *testing.T) {
 	loginResp, err := noFollowClient.Get(loginURL)
 	require.NoError(t, err)
 	defer loginResp.Body.Close()
-	assert.Equal(t, http.StatusFound, loginResp.StatusCode)
+	require.Equal(t, http.StatusOK, loginResp.StatusCode)
+	_, approvedCookies := approveConsent(t, gatewayURL, loginResp, "Proxy Test Agent", localAgent.URL)
 
 	// Simulate user completing Grafana login and callback
 	var stateCookie *http.Cookie
-	for _, c := range loginResp.Cookies() {
+	for _, c := range approvedCookies {
 		if c.Name == "mcp_auth_state" {
 			stateCookie = c
 			break
@@ -636,9 +641,77 @@ func TestE2E_UnifiedProxyServer(t *testing.T) {
 	assert.Contains(t, string(body), "list_dashboards")
 	assert.Equal(t, "session_alice_999", receivedUpstreamCookie)
 
+	// Refresh replaces both tokens; revocation ends the login
+	token := func(form url.Values) (int, oauth.TokenResponse) {
+		resp, err := client.PostForm(gatewayURL+"/mcp/auth/token", form)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		var out oauth.TokenResponse
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	callStatus := func(accessToken string) int {
+		req, err := http.NewRequest(http.MethodGet, gatewayURL+"/mcp/tools", nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		resp, err := client.Do(req)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	status, refreshed := token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {tokens.RefreshToken}, "client_id": {proxyCIMDClientID}})
+	require.Equal(t, http.StatusOK, status)
+	assert.Equal(t, http.StatusUnauthorized, callStatus(tokens.AccessToken))
+	assert.Equal(t, http.StatusOK, callStatus(refreshed.AccessToken))
+
+	revokeResp, err := client.PostForm(gatewayURL+"/mcp/auth/revoke", url.Values{"token": {refreshed.AccessToken}, "client_id": {proxyCIMDClientID}})
+	require.NoError(t, err)
+	_ = revokeResp.Body.Close()
+	assert.Equal(t, http.StatusOK, revokeResp.StatusCode)
+	assert.Equal(t, http.StatusUnauthorized, callStatus(refreshed.AccessToken))
+	status, _ = token(url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshed.RefreshToken}, "client_id": {proxyCIMDClientID}})
+	assert.Equal(t, http.StatusBadRequest, status)
+
 	select {
 	case srvErr := <-errChan:
 		t.Fatalf("Unexpected server error: %v", srvErr)
 	default:
 	}
+}
+
+var (
+	consentTokenField = regexp.MustCompile(`name="consent_token" value="([^"]+)"`)
+	refreshTarget     = regexp.MustCompile(`http-equiv="refresh" content="0;url=([^"]+)"`)
+)
+
+// approveConsent submits the consent page the way a browser would. It returns the address the next
+// page navigates to and the cookies set along with it.
+func approveConsent(t *testing.T, gatewayURL string, page *http.Response, clientName, redirectURI string) (string, []*http.Cookie) {
+	t.Helper()
+	body, err := io.ReadAll(page.Body)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), clientName)
+	assert.Contains(t, string(body), redirectURI)
+	match := consentTokenField.FindSubmatch(body)
+	require.NotNil(t, match, "consent form expected")
+
+	form := url.Values{"consent_token": {string(match[1])}, "decision": {"approve"}}
+	req, err := http.NewRequest(http.MethodPost, gatewayURL+"/mcp/auth/consent", strings.NewReader(form.Encode()))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Origin", gatewayURL)
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	for _, c := range page.Cookies() {
+		req.AddCookie(c)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	next, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(next))
+	target := refreshTarget.FindSubmatch(next)
+	require.NotNil(t, target, "redirect page expected")
+	return html.UnescapeString(string(target[1])), resp.Cookies()
 }

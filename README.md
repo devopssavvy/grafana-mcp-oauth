@@ -97,12 +97,12 @@ flowchart TD
 
 ## 2. Core Components
 
-### 2.1. Unified Gateway Binary & Image: `grafana-mcp-oauth` (Go 1.27.4)
-Central service packaged into a **single, minimal Distroless image** (`gcr.io/distroless/static-debian12:nonroot`, <10MB) supporting **multi-architecture builds (`linux/amd64` and `linux/arm64`)** via Docker Buildx.
+### 2.1. Unified Gateway Binary & Image: `grafana-mcp-oauth` (Go 1.27.5)
+Central service packaged into a **single, minimal Distroless image** (`gcr.io/distroless/static-debian13:nonroot`, <10MB) supporting **multi-architecture builds (`linux/amd64` and `linux/arm64`)** via Docker Buildx.
 
 It operates in 3 distinct modes, configurable via CLI flag `--mode` or environment variable `MODE`:
 
-| Mode | HTTP Port | gRPC Port (9001) | Reverse Proxy `/mcp/*` | ext_authz (gRPC + HTTP Check) | Use Case |
+| Mode | HTTP Port | gRPC Port (9001) | Reverse Proxy `/mcp/*` | ext_authz (gRPC; HTTP check opt-in) | Use Case |
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | **`proxy`** *(Default)* | 8080 | Disabled | Enabled (`TARGET_MCP_URL`) | Disabled | Standalone or Kubernetes Sidecar without Envoy |
 | **`extauthz`** | 8081 | Enabled | Disabled | Enabled | Deployment behind Envoy Gateway or Ingress |
@@ -113,9 +113,10 @@ Key capabilities:
    - `GET /.well-known/oauth-protected-resource`: Provides protected resource metadata per RFC 9728 so MCP clients automatically discover the Authorization Server.
    - `GET /.well-known/oauth-authorization-server`: Provides `authorization_endpoint`, `token_endpoint`, and supports PKCE `S256`. Advertises only the public-client auth method `none`, plus `registration_endpoint` and `client_id_metadata_document_supported` depending on the enabled client protocols (see item 3).
 2. **OAuth 2.1 PKCE Authorization Code Flow**:
-   - `GET /mcp/auth/login`: Triggers browser authentication via Grafana Generic OAuth (`/login/generic_oauth?redirect=/mcp/auth/callback`). Enforces PKCE `S256` per RFC 9700. Prevents Open Redirect by validating `redirect_uri` against the client's redirect policy: loopback interfaces only (`http://localhost`, `http://127.0.0.1`, `http://[::1]`) by default, and `https` only for redirect URIs declared on a static registry entry. URI fragments are always rejected. Sets browser cookie `mcp_auth_state` (SameSite=Lax, HttpOnly) to completely eliminate OAuth Login CSRF.
-   - `GET /mcp/auth/callback`: Validates the `mcp_auth_state` cookie, captures the `grafana_session` cookie from Grafana's response, verifies identity via `/api/user` (strictly rejecting forged sessions), issues a single-use authorization code `mcp_code_...` encrypted and stored in Redis with a 5-minute TTL, re-checks the original `redirect_uri` against the client's redirect policy, then redirects back to the client.
-   - `POST /mcp/auth/token`: Validates authorization code and `code_verifier` using constant-time comparison (`subtle.ConstantTimeCompare`), strictly verifies exact `redirect_uri` match per RFC 6749 Section 4.1.3, verifies `client_id` match when provided, and issues JSON `mcp_access_token` and `mcp_refresh_token` pairs with a `Cache-Control: no-store` header. Supports `grant_type=refresh_token` flow with atomic token rotation and proactive Grafana session liveness checks. Per RFC 6749 Section 5.2, an unknown, expired or already used refresh token, and a refresh token whose Grafana session has expired or was revoked, are rejected with HTTP 400 `invalid_grant`, which tells the client to start a new authorization flow.
+   - `GET /mcp/auth/login`: Validates the request, shows the consent page (see [2.5](#25-security-behavior-and-settings)), then triggers browser authentication via Grafana Generic OAuth (`/login/generic_oauth?redirect=/mcp/auth/callback`). Enforces PKCE `S256` per RFC 9700. Prevents Open Redirect by validating `redirect_uri` against the client's redirect policy: loopback interfaces only (`http://localhost`, `http://127.0.0.1`, `http://[::1]`) by default, and `https` only for redirect URIs declared on a static registry entry. URI fragments are always rejected. Sets browser cookie `mcp_auth_state` (SameSite=Lax, HttpOnly) to completely eliminate OAuth Login CSRF.
+   - `POST /mcp/auth/consent`: Receives the Approve or Deny submission of the consent page. Denying returns `error=access_denied` to the client's redirect URI.
+   - `GET /mcp/auth/callback`: Validates the `mcp_auth_state` cookie, captures the `grafana_session` cookie from Grafana's response, verifies identity via `/api/user` (strictly rejecting forged sessions), issues a single-use authorization code `mcp_code_...` encrypted and stored in Redis with a short TTL (`AUTH_CODE_TTL_SECONDS`, default 60), re-checks the original `redirect_uri` against the client's redirect policy, then redirects back to the client.
+   - `POST /mcp/auth/token`: Validates authorization code and `code_verifier` using constant-time comparison (`subtle.ConstantTimeCompare`), strictly verifies exact `redirect_uri` match per RFC 6749 Section 4.1.3, verifies `client_id` match when provided, and issues JSON `mcp_access_token` and `mcp_refresh_token` pairs with a `Cache-Control: no-store` header. Supports `grant_type=refresh_token` flow with atomic token rotation and proactive Grafana session liveness checks. Per RFC 6749 Section 5.2, an unknown, expired or already used refresh token, and a refresh token whose Grafana session has expired or was revoked, are rejected with HTTP 400 `invalid_grant`, which tells the client to start a new authorization flow. When Grafana or Redis is unavailable the answer is HTTP 503 `temporarily_unavailable` with `Retry-After`, and the refresh token stays valid.
    - `POST /mcp/auth/register`: Stateless RFC 7591 Dynamic Client Registration, served only when `dcr` is enabled (see item 3).
 3. **Client identification: CIMD, Dynamic Client Registration and static registry**:
 
@@ -196,12 +197,70 @@ In enterprise environments and secure cloud infrastructures (e.g. AWS ElastiCach
 * **Zero-Downtime Dynamic Auto-Reload**: The client certificate and key are managed by a thread-safe `GetClientCertificate` reloader that checks file modification timestamps (`os.Stat`) on TLS handshakes. When certificates are rotated on disk (e.g., via cert-manager or Kubernetes Secret/ConfigMap projected volume updates), new connections automatically adopt the updated certificate without requiring a gateway restart. If a file is temporarily malformed during rotation, the gateway safely retains the existing active certificate.
 
 ### 2.4. Upstream `grafana/mcp-grafana` (Zero-Fork)
-Uses the official 100% stock Grafana Labs container image (`grafana/mcp-grafana:latest`). Leverages built-in capabilities in `mcp-grafana`'s Go codebase:
+Uses the official 100% stock Grafana Labs container image (`grafana/mcp-grafana`, pinned by version and digest in the example stacks and the chart). Leverages built-in capabilities in `mcp-grafana`'s Go codebase:
 ```bash
+mcp-grafana --transport streamable-http --endpoint-path /mcp
 GRAFANA_URL=http://grafana:3000
 GRAFANA_FORWARD_HEADERS=Cookie
 ```
-`mcp-grafana` automatically recognizes the `grafana_session` cookie forwarded by Envoy and passes it unaltered to the Grafana API.
+`mcp-grafana` recognizes the `grafana_session` cookie forwarded by the gateway and passes it unaltered to the Grafana API.
+
+Use the Streamable HTTP transport. The SSE transport of `mcp-grafana` does not forward the `Cookie` header of message requests, so tool calls fail with HTTP 401 from Grafana.
+
+**`GET /mcp`.** Per the MCP Streamable HTTP transport, a client may open a standalone event stream with a `GET` on the endpoint, and a server that offers none answers `405`. Proxy mode forwards that `GET` unchanged to the upstream's `/mcp`, so a stock `mcp-grafana` over Streamable HTTP answers its own `405` with `Allow: POST` (checked with 2.3.0). Only when the upstream answers `404`, because it serves SSE only, does the gateway retry the request on `/mcp/sse` and stream that response. The credentials are injected, and the client headers removed, on both requests, and the stream ends with its access token like any other. An SSE-only upstream therefore sees one extra request that answers `404` for every such `GET`. Earlier releases always rewrote this `GET` to `/mcp/sse`, so a Streamable HTTP client got a `404` instead of the `405`.
+
+### 2.5. Security Behavior and Settings
+
+**Consent.** Before a client is authorized, the browser shows a page with the client's name and how far that name can be trusted, its `client_id`, the redirect URI and the Grafana instance. Nothing is issued until the user clicks **Approve**. The submission is protected against cross-site requests by a `SameSite=Strict` cookie and an origin check, and the page cannot be framed. `OAUTH_CONSENT_ENABLED=false` turns the page off.
+
+**Access token lifetime.** An access token expires after `SESSION_TTL`, which slides forward while the session is in use, but never later than `MAX_ACCESS_TOKEN_LIFETIME` after it was issued (a token issued by an earlier release keeps its original expiry and is not extended). The client then uses its refresh token, which does not require a new login while the Grafana session is alive.
+
+**Refresh tokens.** Each refresh token works once, and a refresh also ends the access token it replaces, including that token's open streams. Presenting an already exchanged refresh token more than 10 seconds after its exchange revokes every token of that login. A client that loses a refresh response and retries after that grace period therefore ends its own login and has to sign in again; this is the usual trade-off of reuse detection.
+
+**Refresh token lifetime.** A refresh token also expires `REFRESH_TTL_DAYS` (default 30) after it was issued, and a login can keep refreshing for at most `MAX_REFRESH_TOKEN_LIFETIME` (default `720h`, 30 days) after the login itself. Both apply: a refresh token never works past its window or past the cap. The records of a refresh token are kept for the smaller of that window and the time left to the cap plus `MAX_ACCESS_TOKEN_LIFETIME`, so with a long enough window a client that comes back after the cap finds its login and ends it; with the defaults (both 30 days) a token issued at the login itself has no time beyond the cap, and one issued by a later refresh has up to `MAX_ACCESS_TOKEN_LIFETIME`. When a refresh arrives after the cap, the gateway answers `400 invalid_grant` and ends the login the way a revocation does: the tokens are deleted and the dedicated Grafana session is logged out (a shared browser session is left alone), so the client starts a new authorization. The access token of the last refresh keeps its own lifetime, so a login ends at most `MAX_ACCESS_TOKEN_LIFETIME` after the cap. A login from before this setting existed has no recorded start: its clock starts at its first refresh after the upgrade, so no login ends because of the upgrade itself. For the same reason a rollback, or a rolling upgrade in which a replica of the old release refreshes a token, starts that login's clock again, because the old release does not keep the start time. A code exchange that fails to write its records answers `500` with no tokens and removes what it wrote; the authorization code is single use, so the client has to start a new authorization.
+
+**Client headers.** The gateway removes every client-supplied `X-Grafana-*` header except `X-Grafana-Org-Id`, and `X-Access-Token`, before a request reaches `mcp-grafana`, both in proxy mode and through the ext_authz response. The example Envoy and Gateway API configurations remove them on the route too.
+
+**Open streams.** In proxy and all modes an event stream is closed once its access token is no longer valid: at expiry, and within about 30 seconds of a revocation or client cut-off. In extauthz mode the gateway only sees the request that opens a stream, so limit the stream duration in the ingress (the examples use one hour).
+
+**Rate limits.** Login, consent, registration, token and revocation requests are limited per client address in Redis, and are rejected when Redis cannot be consulted. Behind an ingress, set `TRUSTED_PROXIES` to its addresses; the client address is then the first untrusted `X-Forwarded-For` entry from the right. Without it, all clients share the limit of the ingress address.
+
+**HTTP ext_authz check.** `/extauthz/check` (for NGINX `auth_request`, Traefik `ForwardAuth` and similar) is disabled unless `EXTAUTHZ_HTTP_PORT` is set, and is then served only on that separate listener, never on the public port. Its response, like the gRPC `CheckResponse`, carries the user's Grafana session, so only the ingress should reach the check port and the gRPC port. Enforce that with a NetworkPolicy or mesh mTLS. The listener binds `EXTAUTHZ_HTTP_HOST`, which defaults to `BIND_HOST` and so to all interfaces; the gateway logs a warning at startup when the bound address is not loopback.
+
+| Environment Variable | Default | Description |
+| :--- | :---: | :--- |
+| **`OAUTH_CONSENT_ENABLED`** | `true` | Show the consent page. An unrecognized value keeps it enabled and logs a warning. |
+| **`MAX_ACCESS_TOKEN_LIFETIME`** | `24h` | Longest lifetime of an access token (Go duration, at least `1s`). An invalid value stops startup. |
+| **`MAX_REFRESH_TOKEN_LIFETIME`** | `720h` | Longest a login can keep refreshing, counted from the login (Go duration, from `1s` to `87600h`). An invalid value stops startup. |
+| **`REFRESH_TTL_DAYS`** | `30` | Window of one refresh token, counted from its issue. |
+| **`FORCE_DEDICATED_SESSION`** | `true` | Give MCP its own Grafana session instead of sharing the browser's. See [2.7](#27-grafana-session-modes). |
+| **`GRAFANA_ROTATION_INTERVAL`** | `5m` | How often proxy mode swaps a session's Grafana cookie for a new one. `0` disables it (`GRAFANA_ROTATION_INTERVAL_MINUTES` is the older, minutes-based form). |
+| **`TRUSTED_PROXIES`** | `""` | Comma-separated addresses or CIDRs of the proxies whose `X-Forwarded-For` is used. |
+| **`RATE_LIMIT_LOGIN_RPM`** | `60` | Requests per minute and client address for login plus registration, and separately for consent submissions. |
+| **`RATE_LIMIT_TOKEN_RPM`** | `120` | Requests per minute and client address for token and revocation requests. |
+| **`EXTAUTHZ_HTTP_PORT`** | `""` | Port of the internal HTTP ext_authz listener (extauthz and all modes). Empty disables it. |
+| **`EXTAUTHZ_HTTP_HOST`** | `BIND_HOST` | Interface of that listener. |
+| **`GRPC_REFLECTION_ENABLED`** | `false` | Register gRPC server reflection. |
+| **`INSTANCE_URL`** | derived | URL other replicas use to reach this one. See [2.6](#26-multi-replica-operation-and-peer-forwarding). |
+| **`PEER_FORWARDING_ENABLED`** | `false` | Let a replica replay a request to the replica that owns its MCP session. Any value other than a boolean stops startup. |
+| **`PEER_ALLOWED_CIDRS`** | private ranges | Networks peers may be dialed on when forwarding is enabled. An invalid entry stops startup. |
+
+### 2.6. Multi-replica Operation and Peer Forwarding
+
+Every replica can authenticate any request, because login sessions, refresh tokens and pending logins live in Redis. The live MCP session does not: it lives inside the `mcp-grafana` sidecar of one replica (over SSE it is an open connection to one pod). Peer forwarding is **off by default**. In that case the gateway writes nothing about MCP sessions to Redis, never sends a request to another replica, and a "session not found" answer from the sidecar goes back to the client unchanged.
+
+With `PEER_FORWARDING_ENABLED=true` (chart: `oauthProxy.peerForwarding.enabled`), Redis also holds, per MCP session ID, an encrypted pointer to the owning replica's `INSTANCE_URL`. When a replica receives a request that carries an MCP session ID and its own `mcp-grafana` answers "session not found", it looks up the owner and replays the request there (proxy mode only). The request keeps its bearer token, so the owner authenticates it and attaches the Grafana session cookie itself; the cookie never crosses the network between replicas. Peers are dialed only on loopback, private, carrier-grade NAT and IPv6 unique local addresses (override with `PEER_ALLOWED_CIDRS`), link-local addresses are always refused, redirects are not followed, and a forwarded request is never forwarded again.
+
+You only need forwarding when the upstream issues MCP session IDs and requests are not already routed to the owning replica. Stock `mcp-grafana` over Streamable HTTP issues none (checked with 2.3.0 and 2.5.0), so there is nothing to forward and every replica can serve the session from Redis. Over SSE, or with any upstream that keeps sessions, either enable forwarding or use sticky routing on the MCP session ID. Use Streamable HTTP, as the example stacks and the chart do. The SSE transport of `mcp-grafana` also does not forward the `Cookie` header, so cookie-based sign-in works only over Streamable HTTP.
+
+**Residual risk when enabled.** A forwarded request carries the client's bearer token over the scheme of the owner's `INSTANCE_URL`, which is plain HTTP by default, and the gateway has no TLS listener. The gateway logs a warning at startup when forwarding is enabled and `INSTANCE_URL` uses plain `http`. Where the pod network is not trusted, protect that traffic with a service mesh or an encrypting CNI, point `INSTANCE_URL` at a TLS terminator (`SSL_CERT_FILE` adds a private CA), or use sticky routing so no forwarding is needed. Setting `MCP_MASTER_SECRET` is recommended for multi-replica installs.
+
+### 2.7. Grafana Session Modes
+
+`FORCE_DEDICATED_SESSION` decides whether an MCP client and the user's browser share one Grafana session.
+
+* **Dedicated (`true`, the default).** The MCP client gets its own Grafana session and the browser keeps its own, so neither affects the other. After the login the browser gets its previous `grafana_session` cookie back. If it had no session that can be restored, the gateway clears the cookie it just received, so the browser ends as signed out of Grafana as it started and the MCP session is the only holder of the new session. If Grafana minted no new session for the login, the session is treated as shared and the cookie is left alone.
+* **Shared (`false`).** When the browser already has a Grafana session (and the client does not ask for `prompt=login`), the MCP client reuses that session's cookie. To keep it alive, the gateway swaps it for a new Grafana session on a timer (`GRAFANA_ROTATION_INTERVAL`, proxy mode) and on every token refresh, and Grafana invalidates the old one. The browser still holds the old cookie, so the Grafana web UI signs the user out. This is inherent to sharing one session; it is a known limitation and is not changed. Use dedicated mode unless sharing is required.
 
 ---
 
@@ -221,10 +280,15 @@ make docker-build-multiarch
 
 ### 3.2. Running Architecture A: Envoy Gateway (`MODE=extauthz`)
 
-In this architecture, Envoy handles edge routing, Grafana web traffic bypasses auth, and MCP calls are protected via Envoy gRPC `ext_authz`:
+In this architecture, Envoy handles edge routing, Grafana web traffic bypasses auth, and MCP calls are protected via Envoy gRPC `ext_authz`.
+
+The compose stacks are local demonstrations: they serve plain HTTP, publish their ports on the loopback interface only and have no default passwords.
+
+In this architecture the check runs only when a request opens a stream, so the Envoy and Gateway API examples end every stream after one hour (`max_stream_duration`, `timeouts.request`) and clients reconnect hourly. The Envoy examples also set `use_remote_address: true`: Envoy treats the caller as external and appends its connection address to `X-Forwarded-For`. When another load balancer sits in front of Envoy, `TRUSTED_PROXIES` must cover that balancer as well as Envoy, otherwise all clients share one rate limit.
 
 ```bash
 cd deploy
+export GF_ADMIN_PASSWORD='<password of your choice>'
 docker compose up -d
 ```
 
@@ -238,15 +302,18 @@ In this architecture, `grafana-mcp-oauth` runs as a lightweight direct reverse p
 
 ```bash
 cd deploy
+export REDIS_PASSWORD='<password of your choice>'
 docker compose -f docker-compose.sidecar.yml up -d
 ```
+
+This file does not include Grafana: provide a service reachable as `grafana:3000` on the project network, for example with an override file.
 
 Service Ports:
 * **`:8080`**: Front-door Proxy port for Coding Agents.
 
 ### 3.4. Production Kubernetes Deployment (Helm Chart)
 
-For production deployments on a standard Kubernetes system, use the official Helm chart:
+For production deployments on a standard Kubernetes system, use the official Helm chart. With `ingress.enabled` or `httpRoute.enabled`, `oauthProxy.baseUrl` is required and must start with `https://`:
 
 #### Option A: Install from OCI Registry (Standard Production System)
 
@@ -304,6 +371,16 @@ oauthProxy:
 
 The chart does not render its own `OAUTH_CLIENT_PROTOCOLS` when `oauthProxy.extraEnv` already sets `OAUTH_CLIENT_PROTOCOLS` or the legacy `CIMD_ENFORCEMENT`, so an existing `extraEnv` setting keeps applying after an upgrade. See [Example D in the chart README](charts/grafana-mcp/README.md#example-d-oauth-client-registration-cimd-dcr-and-static-registry).
 
+#### Network policy and DNS
+
+The chart's NetworkPolicy limits the gateway pods' egress to DNS, Valkey, Grafana and the ports in `networkPolicy.egress.ports`. DNS is allowed on `networkPolicy.egress.dnsPorts` (default `[53]`, UDP and TCP). A cluster whose DNS pods listen on another port, such as OpenShift's `dns-default` on 5353, lists it there; any other uncommon need goes into `networkPolicy.egress.extraRules`, which takes ordinary `NetworkPolicyEgressRule` objects. The chart has no per-distribution presets.
+
+```yaml
+networkPolicy:
+  egress:
+    dnsPorts: [53, 5353]
+```
+
 Features include dual-container sidecar architecture with strict loopback isolation (`127.0.0.1`), Kubernetes Gateway API (`HTTPRoute` v1) and Ingress support, official Linux Foundation Valkey session store with mTLS, restrictive NetworkPolicies, and hardened security contexts. See the [Helm Chart Documentation](charts/grafana-mcp/README.md) for complete details.
 
 ---
@@ -317,7 +394,7 @@ Users **only need to enter the URL** into the MCP client configuration file.
 {
   "mcpServers": {
     "grafana-remote": {
-      "url": "http://<gateway-host>:8080/mcp/sse"
+      "url": "https://<gateway-host>/mcp"
     }
   }
 }
@@ -329,19 +406,22 @@ Users **only need to enter the URL** into the MCP client configuration file.
   "mcpServers": {
     "grafana": {
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-sse", "http://<gateway-host>:8080/mcp/sse"]
+      "args": ["-y", "mcp-remote", "https://<gateway-host>/mcp"]
     }
   }
 }
 ```
 
+Pin `mcp-remote` to a version you have reviewed. For the local demo stacks use `http://localhost:8080/mcp`. Clients still configured with `/mcp/sse` should switch to `/mcp`: behind ext_authz they stop working, while the proxy modes only retry their POST requests on `/mcp`.
+
 ### Automated Flow:
-1. When the Agent first connects to `http://<gateway-host>:8080/mcp/sse`, the Gateway returns `401` along with `resource_metadata` discovery hints.
+1. When the Agent first connects to `https://<gateway-host>/mcp`, the Gateway returns `401` along with `resource_metadata` discovery hints.
 2. The Agent automatically fetches `/.well-known/oauth-protected-resource` and launches a temporary local web server on the developer's machine.
-3. The default web browser automatically opens the Grafana SSO login page.
-4. Upon successful authentication, the browser redirects the authorization code back to the local Agent.
-5. The Agent automatically exchanges the code for tokens and persists them securely on your local machine.
-6. All Prometheus/Loki queries from the Agent immediately execute with your exact user authorization and claims!
+3. The default web browser opens the consent page. Check the client and redirect URI, then click **Approve**.
+4. The browser continues to the Grafana SSO login page.
+5. Upon successful authentication, the browser redirects the authorization code back to the local Agent.
+6. The Agent automatically exchanges the code for tokens and persists them securely on your local machine.
+7. All Prometheus/Loki queries from the Agent immediately execute with your exact user authorization and claims!
 
 ### Client identification
 - **CIMD-capable clients** use their metadata document URL as `client_id` and need no configuration on the gateway.
@@ -366,8 +446,13 @@ go test -v -count=1 -race ./...
 - [x] **`pkg/crypto`**: Verifies HMAC-SHA3-512, HKDF-SHA3-512, Argon2id, XChaCha20-Poly1305 AEAD encryption/decryption, and tamper resistance.
 - [x] **`pkg/store`**: Verifies Zero-Knowledge encryption in Redis, ensures raw storage contains no plaintext tokens or sessions, verifies session updates and refresh token rotation.
 - [x] **`pkg/oauth`**: Verifies RFC 9728 & RFC 8414 metadata, blocks Open Redirects against external redirect_uris, rejects forged sessions, enforces CIMD validation and client_id consistency, verifies stateless `/mcp/auth/register` responses and per-client redirect enforcement across protocol sets, and validates the complete PKCE S256 lifecycle and refresh flow.
+- [x] **`pkg/headers`**: Verifies which client headers are removed before a request reaches `mcp-grafana`.
+- [x] **`pkg/proxy`**: Verifies the reverse proxy, header and cookie handling, stream termination, retries and replica forwarding.
+- [x] **`pkg/server`**: Verifies the operating modes, listeners and Redis TLS.
 - [x] **`pkg/extauthz`**: Verifies gRPC Check requests, verifies RFC 9728 challenge headers on missing tokens, extracts Bearer tokens, strips Authorization headers, and injects `Cookie: grafana_session=...`.
 - [x] **`test/e2e_test.go`**: Simulates the complete End-to-End flow: Web User, Coding Agent automated MCP OAuth Discovery, Envoy Gateway, `mcp-grafana`, CIMD enforcement, and Grafana Datasource OAuth Passthru.
+
+The Python scripts in `test/` run against the live compose stacks. They approve the consent page themselves and read the Grafana admin password from `GF_ADMIN_PASSWORD`. See [AGENTS.md](AGENTS.md#42-real-grafana-setup-e2e-testing).
 
 ## License
 

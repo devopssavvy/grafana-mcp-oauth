@@ -36,7 +36,7 @@ func TestLoadFromEnv_Defaults(t *testing.T) {
 	assert.Equal(t, 5*time.Minute, cfg.PendingAuthTTL)
 	assert.Equal(t, 60*time.Second, cfg.AuthCodeTTL)
 	assert.Nil(t, cfg.MasterSecret, "MasterSecret should be nil in zero-config mode")
-	assert.Equal(t, "zero-config (client-derived)", cfg.MasterSecretFingerprint())
+	assert.Equal(t, "zero-config (client-derived)", cfg.MasterSecretMode())
 	assert.False(t, cfg.RedisTLSEnabled)
 	assert.Empty(t, cfg.RedisCAPath)
 	assert.Empty(t, cfg.RedisCertPath)
@@ -59,7 +59,7 @@ func TestLoadFromEnv_ProductionWithoutMasterSecret(t *testing.T) {
 
 	cfg := config.LoadFromEnv()
 	assert.Nil(t, cfg.MasterSecret)
-	assert.Equal(t, "zero-config (client-derived)", cfg.MasterSecretFingerprint())
+	assert.Equal(t, "zero-config (client-derived)", cfg.MasterSecretMode())
 }
 
 func TestLoadFromEnv_WithCustomMasterSecret(t *testing.T) {
@@ -68,7 +68,7 @@ func TestLoadFromEnv_WithCustomMasterSecret(t *testing.T) {
 
 	cfg := config.LoadFromEnv()
 	assert.Equal(t, []byte(customSecret), cfg.MasterSecret)
-	assert.NotEqual(t, "zero-config (client-derived)", cfg.MasterSecretFingerprint())
+	assert.Equal(t, "configured", cfg.MasterSecretMode())
 }
 
 func TestLoadFromEnv_ExtAuthzModeDefaults(t *testing.T) {
@@ -343,4 +343,68 @@ func TestIsValidCookiePath(t *testing.T) {
 	assert.False(t, config.IsValidCookiePath("/grafana; evil"))
 	assert.False(t, config.IsValidCookiePath("/grafana\r\n"))
 	assert.False(t, config.IsValidCookiePath("/grafana?query=1"))
+}
+
+func TestLoadFromEnv_SecuritySettings(t *testing.T) {
+	cfg := config.LoadFromEnv()
+	assert.Equal(t, 24*time.Hour, cfg.MaxAccessTokenLifetime)
+	assert.False(t, cfg.DisableConsent, "consent is on by default")
+	assert.Empty(t, cfg.ExtAuthzHTTPPort, "the HTTP ext_authz listener is off by default")
+	assert.False(t, cfg.GRPCReflectionEnabled)
+	assert.Empty(t, cfg.PeerAllowedCIDRs)
+	assert.False(t, cfg.PeerForwardingEnabled, "peer forwarding is off by default")
+
+	t.Setenv("MAX_ACCESS_TOKEN_LIFETIME", "90m")
+	t.Setenv("OAUTH_CONSENT_ENABLED", "false")
+	t.Setenv("EXTAUTHZ_HTTP_PORT", "8082")
+	t.Setenv("EXTAUTHZ_HTTP_HOST", "127.0.0.1")
+	t.Setenv("GRPC_REFLECTION_ENABLED", "true")
+	t.Setenv("PEER_ALLOWED_CIDRS", "10.2.0.0/16, 192.0.2.7")
+	t.Setenv("PEER_FORWARDING_ENABLED", "true")
+	cfg = config.LoadFromEnv()
+	assert.Equal(t, 90*time.Minute, cfg.MaxAccessTokenLifetime)
+	assert.True(t, cfg.DisableConsent)
+	assert.Equal(t, "8082", cfg.ExtAuthzHTTPPort)
+	assert.Equal(t, "127.0.0.1", cfg.ExtAuthzHTTPHost)
+	assert.True(t, cfg.GRPCReflectionEnabled)
+	assert.Len(t, cfg.PeerAllowedCIDRs, 2)
+	assert.True(t, cfg.PeerForwardingEnabled)
+
+	t.Setenv("OAUTH_CONSENT_ENABLED", "off-please")
+	assert.False(t, config.LoadFromEnv().DisableConsent, "an unrecognized value must not disable consent")
+}
+
+func TestParseSecuritySettings_RejectInvalidValues(t *testing.T) {
+	for _, raw := range []string{"1d", "0", "-1h", "10ms", "forever"} {
+		_, err := config.ParseMaxAccessTokenLifetime(raw)
+		assert.Error(t, err, raw)
+	}
+	for _, raw := range []string{"30d", "0", "-1h", "500ms", "forever", "87601h", "2562040h", "99999999h"} {
+		_, err := config.ParseMaxRefreshTokenLifetime(raw)
+		assert.Error(t, err, raw)
+	}
+	for _, raw := range []string{"10.0.0.0/33", "peer.internal", "10.0.0.0/8,nope"} {
+		_, err := config.ParsePeerAllowedCIDRs(raw)
+		assert.Error(t, err, raw)
+	}
+	for _, raw := range []string{"yes please", "enabled", "2", "on"} {
+		_, err := config.ParsePeerForwardingEnabled(raw)
+		assert.Error(t, err, raw)
+	}
+}
+
+func TestParsePeerForwardingEnabled(t *testing.T) {
+	for raw, want := range map[string]bool{"": false, " ": false, "false": false, "0": false, "true": true, "TRUE": true, "1": true, " true ": true} {
+		got, err := config.ParsePeerForwardingEnabled(raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
+}
+
+func TestParseMaxRefreshTokenLifetime(t *testing.T) {
+	for raw, want := range map[string]time.Duration{"": 720 * time.Hour, " ": 720 * time.Hour, "720h": 720 * time.Hour, "2160h": 2160 * time.Hour, "87600h": 87600 * time.Hour, " 90m ": 90 * time.Minute, "1s": time.Second} {
+		got, err := config.ParseMaxRefreshTokenLifetime(raw)
+		require.NoError(t, err, raw)
+		assert.Equal(t, want, got, raw)
+	}
 }

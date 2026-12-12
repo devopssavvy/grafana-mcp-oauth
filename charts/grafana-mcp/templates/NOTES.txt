@@ -38,7 +38,7 @@ Grafana MCP Server with OAuth 2.1 Sidecar Proxy is deployed!
    - Valkey is enabled in-cluster (zero Bitnami, Linux Foundation chart).
    - TLS in transit: {{ if .Values.redis.tls.enabled }}ENABLED{{ else }}DISABLED{{ end }}
    - Authentication: ENABLED
-   - NetworkPolicy: {{ if .Values.networkPolicy.enabled }}RESTRICTED (pods only){{ else }}DISABLED{{ end }}
+   - NetworkPolicy: {{ if .Values.networkPolicy.enabled }}RESTRICTED (Valkey ingress, gateway egress){{ else }}DISABLED{{ end }}
 {{- else }}
    - External Redis/Valkey configured at: {{ .Values.redis.addr }}
 {{- end }}

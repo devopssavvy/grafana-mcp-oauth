@@ -19,6 +19,7 @@ import (
 
 	"grafana-mcp-oauth/pkg/clients"
 	"grafana-mcp-oauth/pkg/crypto"
+	"grafana-mcp-oauth/pkg/headers"
 	"grafana-mcp-oauth/pkg/oauth"
 	"grafana-mcp-oauth/pkg/store"
 )
@@ -28,7 +29,7 @@ type contextKey string
 const (
 	requestBodyContextKey contextKey = "mcp_request_body"
 	// #nosec G101 -- context key for internal request context, not a hardcoded credential
-	bearerTokenContextKey contextKey = "mcp_internal_auth"
+	requestAuthContextKey contextKey = "mcp_internal_auth"
 )
 
 // orphanedSessionLogoutTimeout bounds the refresh session check and the upstream logout of a
@@ -58,29 +59,41 @@ type Config struct {
 	// so only callers that never configure a policy (tests, embedders) leave it unset.
 	ClientProtocols clients.Protocols
 	ClientRegistry  *clients.Registry
+	// StreamCheckInterval is how often an open event stream re-validates its session (default 30s).
+	StreamCheckInterval time.Duration
+	// PeerAllowedCIDRs are the networks peer replicas may be reached on (default: loopback, private,
+	// unique local and carrier-grade NAT ranges). Ignored when PeerClient is set.
+	PeerAllowedCIDRs []*net.IPNet
+	// PeerForwarding turns on replaying a request to the replica that owns its MCP session, which
+	// needs a pointer to the owner in Redis. Off by default: a "session not found" answer then goes
+	// back to the client unchanged and no pointer is written.
+	PeerForwarding bool
 }
 
 // Proxy is a reverse proxy that authenticates incoming MCP requests via Bearer token,
 // translates the token into a grafana_session cookie, and forwards to stock mcp-grafana.
 type Proxy struct {
-	targetURL        *url.URL
-	baseURL          string
-	instanceURL      string
-	grafanaURL       string
-	rotationInterval time.Duration
-	sessionTTL       time.Duration
-	store            store.SessionStore
-	logger           *slog.Logger
-	peerClient       *http.Client
-	grafanaClient    *http.Client
-	rotateFunc       RotateFunc
-	clientProtocols  clients.Protocols
-	clientRegistry   *clients.Registry
-	rp               *httputil.ReverseProxy
-	inFlightRotation sync.Map
-	rotationCooldown sync.Map
-	activeSessions   sync.Map
-	stopKeepalive    context.CancelFunc
+	targetURL           *url.URL
+	baseURL             string
+	instanceURL         string
+	grafanaURL          string
+	rotationInterval    time.Duration
+	sessionTTL          time.Duration
+	streamCheckInterval time.Duration
+	store               store.SessionStore
+	logger              *slog.Logger
+	upstream            http.RoundTripper
+	peerClient          *http.Client
+	peerForwarding      bool
+	grafanaClient       *http.Client
+	rotateFunc          RotateFunc
+	clientProtocols     clients.Protocols
+	clientRegistry      *clients.Registry
+	rp                  *httputil.ReverseProxy
+	inFlightRotation    sync.Map
+	rotationCooldown    sync.Map
+	activeSessions      sync.Map
+	stopKeepalive       context.CancelFunc
 }
 
 // NewProxy creates a new authenticated MCP reverse proxy.
@@ -106,65 +119,19 @@ func NewProxy(cfg Config, s store.SessionStore) (*Proxy, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
+	if cfg.PeerForwarding && strings.HasPrefix(strings.ToLower(cfg.InstanceURL), "http://") {
+		cfg.Logger.Warn("Peer forwarding is enabled and INSTANCE_URL uses plain http: the bearer token then travels unencrypted between replicas. " +
+			"Use a service mesh, a TLS terminator in front of INSTANCE_URL, or sticky routing on the MCP session ID instead")
+	}
 
 	peerClient := cfg.PeerClient
 	if peerClient == nil {
-		peerClient = &http.Client{
-			Timeout: 15 * time.Second,
-			CheckRedirect: func(req *http.Request, via []*http.Request) error {
-				return http.ErrUseLastResponse // Prohibit redirects on peer forwarding to prevent credential leakage
-			},
-			Transport: &http.Transport{
-				Proxy: http.ProxyFromEnvironment,
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					host, port, err := net.SplitHostPort(addr)
-					if err != nil {
-						return nil, fmt.Errorf("invalid address %q: %w", addr, err)
-					}
-					dialer := &net.Dialer{
-						Timeout:   5 * time.Second,
-						KeepAlive: 30 * time.Second,
-					}
-					if ip := net.ParseIP(host); ip != nil {
-						// Block cloud metadata (169.254.169.254 / link-local)
-						if ip.IsLinkLocalUnicast() || ip.String() == "169.254.169.254" {
-							return nil, fmt.Errorf("peer forward to metadata IP blocked: %s", ip)
-						}
-						return dialer.DialContext(ctx, network, addr)
-					}
-					// Pre-resolve DNS hostnames to verify candidate IPs against metadata / link-local addresses (SSRF defense-in-depth)
-					ips, err := net.DefaultResolver.LookupIP(ctx, "ip", host)
-					if err != nil {
-						return nil, fmt.Errorf("DNS lookup failed for peer host %s: %w", host, err)
-					}
-					var safeIPs []net.IP
-					for _, ip := range ips {
-						if ip.IsLinkLocalUnicast() || ip.String() == "169.254.169.254" {
-							return nil, fmt.Errorf("peer host %s resolved to blocked metadata IP %s", host, ip)
-						}
-						safeIPs = append(safeIPs, ip)
-					}
-					if len(safeIPs) == 0 {
-						return nil, fmt.Errorf("no IP addresses resolved for peer host %s", host)
-					}
-					var lastErr error
-					for _, sip := range safeIPs {
-						safeAddr := net.JoinHostPort(sip.String(), port)
-						conn, err := dialer.DialContext(ctx, network, safeAddr)
-						if err == nil {
-							return conn, nil
-						}
-						lastErr = err
-					}
-					return nil, fmt.Errorf("failed to connect to resolved IPs for %s: %w", host, lastErr)
-				},
-				ForceAttemptHTTP2:     true,
-				MaxIdleConns:          100,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ExpectContinueTimeout: 1 * time.Second,
-			},
-		}
+		peerClient = newPeerClient(cfg.PeerAllowedCIDRs)
+	}
+
+	streamCheckInterval := cfg.StreamCheckInterval
+	if streamCheckInterval <= 0 {
+		streamCheckInterval = defaultStreamCheckInterval
 	}
 
 	grafanaClient := cfg.GrafanaClient
@@ -192,19 +159,22 @@ func NewProxy(cfg Config, s store.SessionStore) (*Proxy, error) {
 	}
 
 	p := &Proxy{
-		targetURL:        target,
-		baseURL:          cfg.BaseURL,
-		instanceURL:      cfg.InstanceURL,
-		grafanaURL:       strings.TrimRight(cfg.GrafanaURL, "/"),
-		rotationInterval: rotationInterval,
-		sessionTTL:       sessionTTL,
-		store:            s,
-		logger:           cfg.Logger,
-		peerClient:       peerClient,
-		grafanaClient:    grafanaClient,
-		rotateFunc:       rotateFunc,
-		clientProtocols:  cfg.ClientProtocols,
-		clientRegistry:   cfg.ClientRegistry,
+		targetURL:           target,
+		baseURL:             cfg.BaseURL,
+		instanceURL:         cfg.InstanceURL,
+		grafanaURL:          strings.TrimRight(cfg.GrafanaURL, "/"),
+		rotationInterval:    rotationInterval,
+		sessionTTL:          sessionTTL,
+		streamCheckInterval: streamCheckInterval,
+		store:               s,
+		logger:              cfg.Logger,
+		upstream:            http.DefaultTransport,
+		peerClient:          peerClient,
+		peerForwarding:      cfg.PeerForwarding,
+		grafanaClient:       grafanaClient,
+		rotateFunc:          rotateFunc,
+		clientProtocols:     cfg.ClientProtocols,
+		clientRegistry:      cfg.ClientRegistry,
 	}
 
 	keepaliveCtx, keepaliveCancel := context.WithCancel(context.Background())
@@ -218,11 +188,9 @@ func NewProxy(cfg Config, s store.SessionStore) (*Proxy, error) {
 			req.URL.Scheme = target.Scheme
 			req.URL.Host = target.Host
 			req.Host = target.Host
-			// For GET requests (e.g. SSE stream), route /mcp and /mcp/ to /mcp/sse for SSE compatibility.
-			// For POST requests, keep /mcp (normalizing /mcp/ to /mcp) for Streamable HTTP compatibility.
-			if req.Method == http.MethodGet && (req.URL.Path == "/mcp" || req.URL.Path == "/mcp/") {
-				req.URL.Path = "/mcp/sse"
-			} else if req.URL.Path == "/mcp/" {
+			// /mcp is the Streamable HTTP endpoint for every method, including the GET that opens its
+			// optional stream. An SSE-only upstream does not have it: fallBackToSSE answers that GET.
+			if req.URL.Path == "/mcp/" {
 				req.URL.Path = "/mcp"
 			}
 			// If request carries Mcp-Session-Id or X-Session-Id header but no query param,
@@ -237,189 +205,22 @@ func NewProxy(cfg Config, s store.SessionStore) (*Proxy, error) {
 		// FlushInterval: -1 ensures immediate flushing for SSE text/event-stream
 		FlushInterval: -1,
 		ModifyResponse: func(resp *http.Response) error {
+			p.fallBackToSSE(resp)
+
 			// Register Streamable HTTP session if Mcp-Session-Id header is returned by upstream
-			if resp != nil {
-				if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
-					regCtx, regCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					if regErr := p.store.RegisterMCPSession(regCtx, sid, p.instanceURL, 120*time.Second); regErr != nil {
-						p.logger.Warn("Failed to register Streamable HTTP session in Redis", "session_id", sid, "error", regErr)
-					} else {
-						p.logger.Info("Registered active MCP Streamable HTTP session in Redis", "session_id", sid, "instance", p.instanceURL)
-					}
-					regCancel()
+			if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" && p.registerRoute(sid) {
+				p.logger.Info("Registered active MCP Streamable HTTP session in Redis", "session_ref", oauth.LogRef(sid), "instance", p.instanceURL)
+			}
+
+			if !isEventStream(resp) && resp.Request != nil && resp.Body != nil {
+				if body, ok := resp.Request.Context().Value(requestBodyContextKey).([]byte); ok && len(body) > 0 {
+					p.recoverResponse(resp, body)
 				}
 			}
 
-			if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-				resp.Header.Set("X-Accel-Buffering", "no")
-				if resp.Request != nil && resp.Body != nil {
-					var token, username string
-					if t, ok := resp.Request.Context().Value(bearerTokenContextKey).(string); ok {
-						token = t
-					}
-					username = resp.Request.Header.Get("X-Forwarded-User")
-
-					sseCtx, cancel := context.WithCancel(resp.Request.Context())
-					resp.Body = &sseBodyWrapper{
-						ReadCloser: resp.Body,
-						proxy:      p,
-						ctx:        sseCtx,
-						cancel:     cancel,
-						token:      token,
-						username:   username,
-					}
-				}
-				return nil
-			}
-
-			// If upstream returned an error about session initialization being in progress,
-			// retry transparently after a short backoff because notifications/initialized arrives
-			// within milliseconds.
-			if resp.Request != nil && resp.Body != nil {
-				if bodyBytes, ok := resp.Request.Context().Value(requestBodyContextKey).([]byte); ok {
-					respBytes, err := io.ReadAll(resp.Body)
-					if err == nil {
-						_ = resp.Body.Close()
-						if bytes.Contains(respBytes, []byte("is invalid during session initialization")) && len(bodyBytes) > 0 {
-							p.logger.Info("Upstream MCP session is still initializing; retrying message request after brief backoff",
-								"path", resp.Request.URL.Path,
-							)
-							backoffs := []time.Duration{150 * time.Millisecond, 250 * time.Millisecond, 400 * time.Millisecond}
-							for _, backoff := range backoffs {
-								time.Sleep(backoff)
-								retryReq, err := http.NewRequestWithContext(
-									resp.Request.Context(),
-									resp.Request.Method,
-									resp.Request.URL.String(),
-									bytes.NewReader(bodyBytes),
-								)
-								if err != nil {
-									break
-								}
-								retryReq.Header = resp.Request.Header.Clone()
-								retryResp, err := http.DefaultTransport.RoundTrip(retryReq)
-								if err == nil {
-									newRespBytes, err := io.ReadAll(retryResp.Body)
-									_ = retryResp.Body.Close()
-									if err == nil && !bytes.Contains(newRespBytes, []byte("is invalid during session initialization")) {
-										p.logger.Info("Transparent retry succeeded: MCP session initialized",
-											"path", resp.Request.URL.Path,
-										)
-										retryResp.Body = io.NopCloser(bytes.NewReader(newRespBytes))
-										*resp = *retryResp
-										return nil
-									}
-								}
-							}
-						} else if resp.StatusCode == http.StatusNotFound && len(bodyBytes) > 0 {
-							// If upstream returned 404, check for path adaptation between /mcp (Streamable HTTP) and /mcp/sse (SSE transport)
-							var altPath string
-							if resp.Request.URL.Path == "/mcp" {
-								altPath = "/mcp/sse"
-							} else if resp.Request.URL.Path == "/mcp/sse" {
-								altPath = "/mcp"
-							}
-							if altPath != "" {
-								retryURL := *resp.Request.URL
-								retryURL.Path = altPath
-								retryReq, rErr := http.NewRequestWithContext(resp.Request.Context(), resp.Request.Method, retryURL.String(), bytes.NewReader(bodyBytes))
-								if rErr == nil {
-									retryReq.Header = resp.Request.Header.Clone()
-									retryResp, doErr := p.peerClient.Do(retryReq)
-									if doErr == nil {
-										retryRespBytes, err := io.ReadAll(retryResp.Body)
-										_ = retryResp.Body.Close()
-										if err == nil && retryResp.StatusCode != http.StatusNotFound {
-											p.logger.Info("Transparent path adaptation succeeded",
-												"original_path", resp.Request.URL.Path,
-												"adapted_path", altPath,
-												"status", retryResp.StatusCode,
-											)
-											retryResp.Body = io.NopCloser(bytes.NewReader(retryRespBytes))
-											*resp = *retryResp
-											return nil
-										}
-									}
-								}
-							}
-
-							// If still not found and indicates missing session, attempt cross-replica peer forwarding
-							if bytes.Contains(respBytes, []byte("session not found")) {
-								sessID := extractSessionID(resp.Request)
-								isPeerHop := resp.Request.Header.Get("X-MCP-Peer-Hop") == "true"
-								if sessID != "" && !isPeerHop {
-									ownerURL, err := p.store.GetMCPSession(resp.Request.Context(), sessID)
-									if err == nil && ownerURL != "" && !isSelf(ownerURL, p.instanceURL) {
-										p.logger.Info("Upstream MCP session not found locally; forwarding to peer replica",
-											"session_id", sessID,
-											"peer", ownerURL,
-											"path", resp.Request.URL.Path,
-										)
-										targetURL, err := url.Parse(ownerURL)
-										if err == nil && (targetURL.Scheme == "http" || targetURL.Scheme == "https") {
-											peerReqURL := *resp.Request.URL
-											peerReqURL.Scheme = targetURL.Scheme
-											peerReqURL.Host = targetURL.Host
-											peerReq, err := http.NewRequestWithContext(
-												resp.Request.Context(),
-												resp.Request.Method,
-												peerReqURL.String(),
-												bytes.NewReader(bodyBytes),
-											)
-											if err == nil {
-												peerReq.Header = resp.Request.Header.Clone()
-												peerReq.Header.Set("X-MCP-Peer-Hop", "true")
-												if token, ok := resp.Request.Context().Value(bearerTokenContextKey).(string); ok && token != "" {
-													peerReq.Header.Set("Authorization", "Bearer "+token)
-												}
-												peerResp, err := p.peerClient.Do(peerReq)
-												if err != nil {
-													p.logger.Warn("Cross-replica peer forwarding network error",
-														"session_id", sessID,
-														"peer", ownerURL,
-														"error", err,
-													)
-												} else {
-													peerRespBytes, err := io.ReadAll(peerResp.Body)
-													_ = peerResp.Body.Close()
-													if err == nil {
-														if peerResp.StatusCode != http.StatusNotFound {
-															p.logger.Info("Cross-replica peer forwarding succeeded",
-																"session_id", sessID,
-																"peer", ownerURL,
-																"status", peerResp.StatusCode,
-															)
-															// Renew session TTL in Redis on successful forward
-															renewCtx, renewCancel := context.WithTimeout(context.Background(), 2*time.Second)
-															_ = p.store.RegisterMCPSession(renewCtx, sessID, ownerURL, 120*time.Second)
-															renewCancel()
-
-															peerResp.Body = io.NopCloser(bytes.NewReader(peerRespBytes))
-															*resp = *peerResp
-															return nil
-														}
-														// Peer returned 404; prune dead session from Redis immediately
-														_ = p.store.DeleteMCPSession(resp.Request.Context(), sessID)
-														p.logger.Info("Pruned dead MCP session from Redis following peer 404",
-															"session_id", sessID,
-															"peer", ownerURL,
-														)
-													}
-												}
-											}
-										}
-									}
-								}
-								p.logger.Warn("Upstream MCP session not found; client is using a stale session ID or server restarted",
-									"session_id", sessID,
-									"path", resp.Request.URL.Path,
-									"query", resp.Request.URL.RawQuery,
-								)
-							}
-						}
-						resp.Body = io.NopCloser(bytes.NewReader(respBytes))
-					}
-				}
+			// Checked last: a retry or a peer may have answered with a stream
+			if isEventStream(resp) {
+				p.watchStream(resp)
 			}
 			return nil
 		},
@@ -477,8 +278,18 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Clone request and mutate headers for upstream forwarding
-	outReq := r.Clone(r.Context())
+	// Clone request and mutate headers for upstream forwarding. The context can be cancelled apart
+	// from the client's so that a stream whose session ends is cut off upstream too.
+	ctx, abort := context.WithCancel(r.Context())
+	defer abort()
+	outReq := r.Clone(ctx)
+
+	// Client headers that choose the Grafana instance or credential must not travel next to the
+	// injected session. Retries and peer forwarding copy these headers, so this covers them.
+	headers.Strip(outReq.Header)
+	// A client could name a header the gateway injects below in Connection, and the reverse proxy
+	// would remove it after the injection.
+	headers.StripHopByHop(outReq.Header)
 
 	// Strip Bearer Authorization header so internal token never leaks upstream
 	outReq.Header.Del("Authorization")
@@ -515,111 +326,13 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		outReq = outReq.WithContext(context.WithValue(outReq.Context(), requestBodyContextKey, bodyBytes))
 	}
 
-	outReq = outReq.WithContext(context.WithValue(outReq.Context(), bearerTokenContextKey, token))
+	outReq = outReq.WithContext(context.WithValue(outReq.Context(), requestAuthContextKey, &requestAuth{
+		token:     token,
+		username:  username,
+		expiresAt: session.ExpiresAt,
+		abort:     abort,
+	}))
 	p.rp.ServeHTTP(w, outReq)
-}
-
-type sseBodyWrapper struct {
-	io.ReadCloser
-	proxy      *Proxy
-	ctx        context.Context
-	cancel     context.CancelFunc
-	sessionID  string
-	registered bool
-	buf        []byte
-	mu         sync.Mutex
-	token      string
-	username   string
-}
-
-func (w *sseBodyWrapper) Read(p []byte) (int, error) {
-	n, err := w.ReadCloser.Read(p)
-	if n > 0 {
-		w.mu.Lock()
-		if !w.registered {
-			w.buf = append(w.buf, p[:n]...)
-			if m := sessionIDRegex.FindSubmatch(w.buf); len(m) > 1 {
-				w.sessionID = string(m[1])
-				w.registered = true
-				w.buf = nil
-				sessID := w.sessionID
-
-				// Register in Redis with 120s TTL
-				regCtx, regCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				if regErr := w.proxy.store.RegisterMCPSession(regCtx, sessID, w.proxy.instanceURL, 120*time.Second); regErr != nil {
-					w.proxy.logger.Warn("Failed to register MCP session in Redis", "session_id", sessID, "error", regErr)
-				} else {
-					w.proxy.logger.Info("Registered active MCP SSE session in Redis", "session_id", sessID, "instance", w.proxy.instanceURL)
-				}
-				regCancel()
-
-				// Launch background sliding renewal ticker
-				go func(sid string, bgCtx context.Context) {
-					ticker := time.NewTicker(30 * time.Second)
-					defer ticker.Stop()
-					for {
-						select {
-						case <-bgCtx.Done():
-							return
-						case <-ticker.C:
-							if w.token != "" && w.proxy.store != nil {
-								chkCtx, chkCancel := context.WithTimeout(context.Background(), 5*time.Second)
-								_, err := w.proxy.store.GetSession(chkCtx, w.token)
-								chkCancel()
-								if err != nil {
-									if errors.Is(err, store.ErrSessionNotFound) || errors.Is(err, store.ErrSessionExpired) {
-										w.proxy.logger.Warn("Terminating active MCP SSE session: session expired or revoked",
-											"session_id", sid,
-											"username", w.username,
-										)
-										delCtx, delCancel := context.WithTimeout(context.Background(), 5*time.Second)
-										_ = w.proxy.store.DeleteMCPSession(delCtx, sid)
-										delCancel()
-										w.cancel()
-										return
-									}
-									// Transient network or Redis timeout; preserve active SSE session for next tick
-									w.proxy.logger.Warn("Transient store error during SSE session verification; retaining",
-										"error", err,
-										"session_id", sid,
-										"username", w.username,
-									)
-								} else {
-									w.proxy.touchActiveSession(w.token, w.username)
-								}
-							}
-							tCtx, tCancel := context.WithTimeout(context.Background(), 5*time.Second)
-							_ = w.proxy.store.RegisterMCPSession(tCtx, sid, w.proxy.instanceURL, 120*time.Second)
-							tCancel()
-						}
-					}
-				}(sessID, w.ctx)
-			} else if len(w.buf) > 4096 {
-				w.buf = w.buf[len(w.buf)-1024:]
-			}
-		}
-		w.mu.Unlock()
-	}
-	return n, err
-}
-
-func (w *sseBodyWrapper) Close() error {
-	w.mu.Lock()
-	sessID := w.sessionID
-	w.cancel()
-	w.mu.Unlock()
-
-	// Never delete the session from Redis immediately on SSE stream closure.
-	// Preserving the session in Redis for its TTL (120s sliding window) allows:
-	// 1. Reconnection & token-refresh flows where the client closes the SSE stream
-	//    and subsequently sends POST requests to an alternate replica.
-	// 2. High-availability peer forwarding to continue routing to the session owner.
-	// Truly dead sessions are cleaned up automatically via Redis TTL or pruned
-	// upon receiving an explicit 404 from the peer replica.
-	if sessID != "" {
-		w.proxy.logger.Debug("SSE stream closed for MCP session (retained in Redis for TTL)", "session_id", sessID)
-	}
-	return w.ReadCloser.Close()
 }
 
 func extractSessionID(req *http.Request) string {
@@ -928,12 +641,14 @@ func (p *Proxy) triggerAsyncGrafanaRotation(token, currentSession, username stri
 	}()
 }
 
-// logoutOrphanedRotatedSession logs out upstream the Grafana session minted by a rotation whose
-// MCP session ended while the rotation was in flight, so the new cookie, stored nowhere, does not
-// stay valid in Grafana. Shared browser sessions are never logged out, and nothing is done when
-// the rotation kept the current cookie or when the session as stored before the rotation is unknown.
-// Nothing is done either while the session's refresh session may still exist: then the access
-// session only expired, and the refresh token still needs the same upstream Grafana session.
+// logoutOrphanedRotatedSession deals with the Grafana session minted by a rotation whose MCP access
+// session ended while the rotation was in flight.
+//
+// While the login's refresh session exists the access session only expired: the new cookie is stored
+// there, so the refresh token keeps working. Otherwise the new cookie is logged out upstream so it,
+// stored nowhere, does not stay valid in Grafana. Shared browser sessions are never logged out, and
+// nothing is done when the rotation kept the current cookie or when the session as stored before the
+// rotation is unknown.
 func (p *Proxy) logoutOrphanedRotatedSession(session *store.SessionData, currentSession, newSession, username string) {
 	if session == nil || newSession == "" || newSession == currentSession {
 		p.logger.Info("Session ended while its Grafana session was rotating; rotation discarded", "username", username)
@@ -941,12 +656,26 @@ func (p *Proxy) logoutOrphanedRotatedSession(session *store.SessionData, current
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), orphanedSessionLogoutTimeout)
 	defer cancel()
-	if session.RefreshToken != "" {
-		if _, err := p.store.GetRefreshSession(ctx, session.RefreshToken); !errors.Is(err, store.ErrInvalidRefreshToken) {
+
+	refreshToken := session.RefreshToken
+	if session.FamilyID != "" {
+		if family, err := p.store.GetTokenFamily(ctx, session.FamilyID); err == nil {
+			refreshToken = family.RefreshToken
+		}
+	}
+	if refreshToken != "" {
+		refresh, err := p.store.GetRefreshSession(ctx, refreshToken)
+		if !errors.Is(err, store.ErrInvalidRefreshToken) {
+			if err == nil && refresh.GrafanaSession == currentSession {
+				if err := p.store.UpdateRefreshGrafanaSession(ctx, refreshToken, newSession); err != nil {
+					p.logger.Warn("Failed to store the rotated Grafana session in the refresh session", "error", err, "username", username)
+				}
+			}
 			p.logger.Info("Access session expired while its Grafana session was rotating; kept the Grafana session of its refresh token", "username", username)
 			return
 		}
 	}
+
 	orphaned := *session
 	orphaned.GrafanaSession = newSession
 	attempted, err := oauth.LogoutDedicatedGrafanaSession(ctx, p.grafanaURL, &orphaned, p.grafanaClient)
@@ -979,24 +708,24 @@ func extractBearerToken(header string) string {
 }
 
 func buildCookieHeader(existingCookie, grafanaSession string) string {
-	sessionCookie := fmt.Sprintf("grafana_session=%s", grafanaSession)
-	if existingCookie == "" {
-		return sessionCookie
-	}
+	// Replace any untrusted or stale grafana_session cookie provided by the client (cookie smuggling)
+	parts := withoutGrafanaSession(existingCookie)
+	return strings.Join(append(parts, fmt.Sprintf("grafana_session=%s", grafanaSession)), "; ")
+}
 
-	// Strip any untrusted or stale grafana_session cookies provided by client case-insensitively (fixes Cookie Smuggling)
+// withoutGrafanaSession returns the cookies of a Cookie header except grafana_session, matched
+// case-insensitively.
+func withoutGrafanaSession(cookieHeader string) []string {
 	var parts []string
-	for _, c := range strings.Split(existingCookie, ";") {
+	for _, c := range strings.Split(cookieHeader, ";") {
 		c = strings.TrimSpace(c)
 		if c == "" {
 			continue
 		}
-		kv := strings.SplitN(c, "=", 2)
-		cookieName := strings.TrimSpace(kv[0])
-		if !strings.EqualFold(cookieName, "grafana_session") {
+		name, _, _ := strings.Cut(c, "=")
+		if !strings.EqualFold(strings.TrimSpace(name), "grafana_session") {
 			parts = append(parts, c)
 		}
 	}
-	parts = append(parts, sessionCookie)
-	return strings.Join(parts, "; ")
+	return parts
 }

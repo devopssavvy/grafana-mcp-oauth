@@ -18,6 +18,8 @@ static_resources:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: ingress_http
           codec_type: AUTO
+          # Append the real peer to X-Forwarded-For instead of passing a client-supplied value through
+          use_remote_address: true
           normalize_path: true
           merge_slashes: true
           route_config:
@@ -52,12 +54,28 @@ static_resources:
                   cluster: mcp_proxies
                   timeout: 0s # Disabled timeout for long-lived SSE connections
                   idle_timeout: 300s
+                # Clients must not choose the Grafana instance or credential. The gateway also removes any other
+                # X-Grafana-* header except X-Grafana-Org-Id.
+                request_headers_to_remove:
+                - x-grafana-url
+                - x-grafana-api-key
+                - x-grafana-service-account-token
+                - x-grafana-id
+                - x-access-token
               - match:
                   prefix: "/mcp/"
                 route:
                   cluster: mcp_proxies
                   timeout: 0s # Disabled timeout for long-lived SSE connections
                   idle_timeout: 300s
+                # Clients must not choose the Grafana instance or credential. The gateway also removes any other
+                # X-Grafana-* header except X-Grafana-Org-Id.
+                request_headers_to_remove:
+                - x-grafana-url
+                - x-grafana-api-key
+                - x-grafana-service-account-token
+                - x-grafana-id
+                - x-access-token
 
               # 4. Regular Grafana Web User Traffic
               - match:

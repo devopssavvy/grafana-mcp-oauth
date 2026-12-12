@@ -74,6 +74,7 @@ func setupOAuthTestEnv(t *testing.T) (*oauth.Handler, *store.RedisSessionStore, 
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:   true,
 		BaseURL:          "http://localhost:8080",
 		GrafanaURL:       mockGrafana.URL,
 		GrafanaPublicURL: mockGrafana.URL,
@@ -612,6 +613,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("required mode: missing client_id is rejected", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -629,6 +631,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("required mode: non-URL client_id is rejected", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -646,6 +649,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("required mode: redirect_uri not in metadata is rejected", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -663,6 +667,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("required mode: valid CIMD with dynamic loopback port succeeds", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -731,6 +736,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("token exchange with mismatched client_id fails", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -787,6 +793,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("token exchange missing client_id under required mode is rejected", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -842,6 +849,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("token exchange with valid client_id stores client_id in session", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:        true,
 			BaseURL:               "http://localhost:8080",
 			GrafanaURL:            mockGrafana.URL,
 			CIMDEnforcement:       "required",
@@ -904,6 +912,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 
 	t.Run("RFC 8414 metadata advertises CIMD support", func(t *testing.T) {
 		hRequired := oauth.NewHandler(oauth.Config{
+			DisableConsent:  true,
 			BaseURL:         "http://localhost:8080",
 			CIMDEnforcement: "required",
 		}, st)
@@ -918,6 +927,7 @@ func TestHandler_CIMD_Enforcement(t *testing.T) {
 		assert.Equal(t, true, meta["client_id_metadata_document_supported"])
 
 		hDisabled := oauth.NewHandler(oauth.Config{
+			DisableConsent:  true,
 			BaseURL:         "http://localhost:8080",
 			CIMDEnforcement: "disabled",
 		}, st)
@@ -937,6 +947,7 @@ func TestHandler_RefreshToken_CIMD_Required(t *testing.T) {
 	defer mockGrafana.Close()
 
 	h := oauth.NewHandler(oauth.Config{
+		DisableConsent:   true,
 		BaseURL:          "http://localhost:8080",
 		GrafanaURL:       mockGrafana.URL,
 		GrafanaPublicURL: mockGrafana.URL,
@@ -1092,6 +1103,7 @@ func TestHandler_RefreshToken_CIMD_Permissive(t *testing.T) {
 	defer mockGrafana.Close()
 
 	h := oauth.NewHandler(oauth.Config{
+		DisableConsent:   true,
 		BaseURL:          "http://localhost:8080",
 		GrafanaURL:       mockGrafana.URL,
 		GrafanaPublicURL: mockGrafana.URL,
@@ -1193,6 +1205,7 @@ func TestHandler_CookieSecure_Configuration(t *testing.T) {
 
 	t.Run("CookieSecure false sets cookie Secure false", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:   true,
 			BaseURL:          "http://localhost:8080",
 			GrafanaURL:       mockGrafana.URL,
 			GrafanaPublicURL: mockGrafana.URL,
@@ -1242,6 +1255,7 @@ func TestHandler_CookieSecure_Configuration(t *testing.T) {
 
 	t.Run("CookieSecure true sets cookie Secure true", func(t *testing.T) {
 		h := oauth.NewHandler(oauth.Config{
+			DisableConsent:   true,
 			BaseURL:          "https://example.com",
 			GrafanaURL:       mockGrafana.URL,
 			GrafanaPublicURL: mockGrafana.URL,
@@ -1296,6 +1310,7 @@ func TestHandler_RateLimiter_ForwardedHeaders_UntrustedPeer(t *testing.T) {
 
 	// Rate limit login to 2 RPM
 	h := oauth.NewHandler(oauth.Config{
+		DisableConsent:    true,
 		BaseURL:           "http://localhost:8080",
 		GrafanaURL:        mockGrafana.URL,
 		GrafanaPublicURL:  mockGrafana.URL,
@@ -1473,6 +1488,7 @@ func TestHandler_RefreshTokenGrant_WithGrafanaRotation(t *testing.T) {
 	require.NoError(t, err)
 
 	h := oauth.NewHandler(oauth.Config{
+		DisableConsent:  true,
 		BaseURL:         "http://localhost:8080",
 		GrafanaURL:      mockGrafana.URL,
 		CIMDEnforcement: "disabled",
@@ -1646,6 +1662,7 @@ func TestHandleLogin_ForceDedicatedSession_PreservesOriginalBrowserSessionWithou
 	defer mockGrafana.Close()
 
 	cfg := oauth.Config{
+		DisableConsent:        true,
 		BaseURL:               "http://localhost:8080",
 		GrafanaURL:            mockGrafana.URL,
 		GrafanaPublicURL:      mockGrafana.URL,
@@ -1701,6 +1718,7 @@ func TestHandler_CookiePath_Custom(t *testing.T) {
 
 	customCookiePath := "/grafana/"
 	cfg := oauth.Config{
+		DisableConsent:        true,
 		BaseURL:               "http://localhost:8080",
 		GrafanaURL:            mockGrafana.URL,
 		GrafanaPublicURL:      mockGrafana.URL,
@@ -1956,6 +1974,7 @@ func TestHandleRevoke_AccessToken_Success(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:   true,
 		BaseURL:          "http://localhost:8080",
 		GrafanaURL:       mockGrafana.URL,
 		GrafanaPublicURL: mockGrafana.URL,
@@ -2036,6 +2055,7 @@ func TestHandleRevoke_RefreshToken_Success(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:   true,
 		BaseURL:          "http://localhost:8080",
 		GrafanaURL:       mockGrafana.URL,
 		GrafanaPublicURL: mockGrafana.URL,
@@ -2257,6 +2277,7 @@ func TestHandleRevoke_CIMDRequired_MissingClientID_Rejected(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:  true,
 		BaseURL:         "http://localhost:8080",
 		CIMDEnforcement: "required",
 	}
@@ -2322,6 +2343,7 @@ func TestHandleRevoke_RefreshToken_RevokesAssociatedAccessToken(t *testing.T) {
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:  true,
 		BaseURL:         "http://localhost:8080",
 		CIMDEnforcement: "disabled",
 	}
@@ -2383,6 +2405,7 @@ func TestHandleRevoke_SharedBrowserSession_DoesNotCallUpstreamLogout(t *testing.
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:  true,
 		BaseURL:         "http://localhost:8080",
 		GrafanaURL:      mockGrafana.URL,
 		HTTPClient:      mockGrafana.Client(),

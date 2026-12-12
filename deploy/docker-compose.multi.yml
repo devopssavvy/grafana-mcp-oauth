@@ -1,13 +1,17 @@
 version: '3.8'
 
+# LOCAL DEMONSTRATION ONLY: plain HTTP, published on the loopback interface. Do not use it as a
+# production deployment.
+# Used by the scripts in test/. Requires GF_ADMIN_PASSWORD in the environment.
+
 services:
   # Front Door: Envoy Load Balancer balancing round-robin between 2 proxy replicas
   envoy:
-    image: envoyproxy/envoy:v1.31-latest
+    image: envoyproxy/envoy:v1.31.10@sha256:caa5b411be1633b90023592a34a7e010c933d6e60206c758f631485e53006865
     container_name: mcp-multi-envoy
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
       - "127.0.0.1:9901:9901"
     volumes:
       - ./envoy/envoy.multi.yaml:/etc/envoy/envoy.yaml:ro
@@ -42,6 +46,11 @@ services:
       - OAUTH_CLIENTS_FILE=/etc/grafana-mcp-oauth/clients.yaml
       - FORCE_DEDICATED_SESSION=${FORCE_DEDICATED_SESSION:-true}
       - GRAFANA_ROTATION_INTERVAL=${GRAFANA_ROTATION_INTERVAL:-2s}
+      - MAX_ACCESS_TOKEN_LIFETIME=${MAX_ACCESS_TOKEN_LIFETIME:-24h}
+      - MAX_REFRESH_TOKEN_LIFETIME=${MAX_REFRESH_TOKEN_LIFETIME:-720h}
+      - OAUTH_CONSENT_ENABLED=${OAUTH_CONSENT_ENABLED:-true}
+      # Off by default in the gateway. The multi-replica test stack turns it on to exercise forwarding
+      - PEER_FORWARDING_ENABLED=${PEER_FORWARDING_ENABLED:-true}
       - LOG_LEVEL=debug
     volumes:
       - ${OAUTH_CLIENTS_FILE_HOST:-./clients.multi.yaml}:/etc/grafana-mcp-oauth/clients.yaml:ro
@@ -53,7 +62,7 @@ services:
       - mcp-multi-network
 
   mcp-grafana-1:
-    image: grafana/mcp-grafana:latest
+    image: grafana/mcp-grafana:2.3.0@sha256:c27248b5919d09d64ea273ca1b128b32902c6796f6e2dfcd11849d4f1363f9ed
     container_name: mcp-grafana-1
     restart: unless-stopped
     command: ["--transport", "streamable-http", "--address", "0.0.0.0:8000", "--endpoint-path", "/mcp", "--allowed-hosts", "*"]
@@ -87,6 +96,11 @@ services:
       - OAUTH_CLIENTS_FILE=/etc/grafana-mcp-oauth/clients.yaml
       - FORCE_DEDICATED_SESSION=${FORCE_DEDICATED_SESSION:-true}
       - GRAFANA_ROTATION_INTERVAL=${GRAFANA_ROTATION_INTERVAL:-2s}
+      - MAX_ACCESS_TOKEN_LIFETIME=${MAX_ACCESS_TOKEN_LIFETIME:-24h}
+      - MAX_REFRESH_TOKEN_LIFETIME=${MAX_REFRESH_TOKEN_LIFETIME:-720h}
+      - OAUTH_CONSENT_ENABLED=${OAUTH_CONSENT_ENABLED:-true}
+      # Off by default in the gateway. The multi-replica test stack turns it on to exercise forwarding
+      - PEER_FORWARDING_ENABLED=${PEER_FORWARDING_ENABLED:-true}
       - LOG_LEVEL=debug
     volumes:
       - ${OAUTH_CLIENTS_FILE_HOST:-./clients.multi.yaml}:/etc/grafana-mcp-oauth/clients.yaml:ro
@@ -98,7 +112,7 @@ services:
       - mcp-multi-network
 
   mcp-grafana-2:
-    image: grafana/mcp-grafana:latest
+    image: grafana/mcp-grafana:2.3.0@sha256:c27248b5919d09d64ea273ca1b128b32902c6796f6e2dfcd11849d4f1363f9ed
     container_name: mcp-grafana-2
     restart: unless-stopped
     command: ["--transport", "streamable-http", "--address", "0.0.0.0:8000", "--endpoint-path", "/mcp", "--allowed-hosts", "*"]
@@ -115,7 +129,7 @@ services:
   # SHARED INFRASTRUCTURE: Redis / Valkey + Grafana
   # ============================================================================
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: mcp-multi-redis
     restart: unless-stopped
     command: redis-server --save "" --appendonly no
@@ -123,16 +137,15 @@ services:
       - mcp-multi-network
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.3.1@sha256:0615ec4fbd4072004b7d86b46ded63013a74b7d6eb1119273dd89e8fa25c13cf
     container_name: mcp-multi-grafana
     restart: unless-stopped
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_ADMIN_PASSWORD:?set GF_ADMIN_PASSWORD to a password of your choice}
       - GF_SERVER_ROOT_URL=http://localhost:8080/
       - GF_AUTH_GENERIC_OAUTH_ENABLED=true
       - GF_AUTH_GENERIC_OAUTH_NAME=Enterprise SSO
       - GF_USERS_ALLOW_SIGN_UP=false
-      - GF_AUTH_ANONYMOUS_ENABLED=true
     networks:
       - mcp-multi-network
 

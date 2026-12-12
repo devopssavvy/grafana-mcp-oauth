@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -166,7 +167,10 @@ func TestExtAuthz_HTTPCheck(t *testing.T) {
 	assert.Equal(t, http.StatusOK, w.Code)
 	assert.Equal(t, "grafana_session=grafana_sess_dave_67890", w.Header().Get("Cookie"))
 	assert.Equal(t, "dave", w.Header().Get("X-Forwarded-User"))
-	assert.Equal(t, "authorization", w.Header().Get("x-envoy-auth-headers-to-remove"))
+	removed := strings.Split(w.Header().Get("x-envoy-auth-headers-to-remove"), ",")
+	assert.Equal(t, "authorization", removed[0])
+	assert.Subset(t, removed, restrictedHeaders)
+	assert.NotContains(t, removed, "x-grafana-org-id")
 	assert.Empty(t, w.Header().Get("X-Grafana-Session"), "X-Grafana-Session must not be exposed in HTTP check response")
 
 	// Unauthorized HTTP request
@@ -175,4 +179,28 @@ func TestExtAuthz_HTTPCheck(t *testing.T) {
 	srv.HandleHTTPCheck(wUnauth, reqUnauth)
 	assert.Equal(t, http.StatusUnauthorized, wUnauth.Code)
 	assert.Contains(t, wUnauth.Header().Get("WWW-Authenticate"), "resource_metadata=")
+}
+
+var restrictedHeaders = []string{
+	"x-grafana-url", "x-grafana-api-key", "x-grafana-service-account-token", "x-grafana-id", "x-access-token",
+}
+
+func TestExtAuthz_Check_RemovesClientGrafanaHeaders(t *testing.T) {
+	ctx := context.Background()
+	srv, st := setupExtAuthzTest(t)
+	require.NoError(t, st.SaveSession(ctx, "tok", &store.SessionData{GrafanaSession: "gs"}, time.Hour))
+
+	resp, err := srv.Check(ctx, &authv3.CheckRequest{Attributes: &authv3.AttributeContext{Request: &authv3.AttributeContext_Request{
+		Http: &authv3.AttributeContext_HttpRequest{Headers: map[string]string{
+			"authorization":    "Bearer tok",
+			"x-grafana-url":    "http://elsewhere.example",
+			"x-grafana-extra":  "v",
+			"x-grafana-org-id": "2",
+		}},
+	}}})
+	require.NoError(t, err)
+
+	removed := resp.GetOkResponse().GetHeadersToRemove()
+	assert.Subset(t, removed, append([]string{"authorization", "x-grafana-extra"}, restrictedHeaders...))
+	assert.NotContains(t, removed, "x-grafana-org-id")
 }

@@ -57,14 +57,14 @@ spec:
         - protocol: TCP
           port: 8080
   egress:
-    # Allow DNS resolution
-    - to:
-        - namespaceSelector: {}
-      ports:
+    # Allow DNS resolution (any resolver, including a node-local cache) on networkPolicy.egress.dnsPorts
+    - ports:
+        {{- range (.Values.networkPolicy.egress.dnsPorts | default (list 53)) }}
         - protocol: UDP
-          port: 53
+          port: {{ . }}
         - protocol: TCP
-          port: 53
+          port: {{ . }}
+        {{- end }}
     # Allow connection to Valkey session store
     - to:
         - podSelector:
@@ -74,6 +74,49 @@ spec:
       ports:
         - protocol: TCP
           port: 6379
-    # Allow connection to Grafana backend and other configured endpoints
-    - {}
+    {{- if eq (toString (.Values.oauthProxy.peerForwarding).enabled) "true" }}
+    # Allow peer forwarding between replicas
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "grafana-mcp.selectorLabels" . | nindent 14 }}
+              app.kubernetes.io/component: mcp-server
+      ports:
+        - protocol: TCP
+          port: 8080
+    {{- end }}
+    # Allow Grafana, an external session store and public HTTPS, but never link-local (cloud metadata)
+    {{- $ports := list }}
+    {{- range .Values.networkPolicy.egress.ports }}
+    {{- $ports = append $ports (int .) }}
+    {{- end }}
+    {{- $grafanaPort := regexFind ":[0-9]+$" (urlParse .Values.grafana.url).host | trimPrefix ":" }}
+    {{- if $grafanaPort }}
+    {{- $ports = append $ports (int $grafanaPort) }}
+    {{- end }}
+    {{- if not .Values.valkey.enabled }}
+    {{- $redisPort := regexFind ":[0-9]+$" .Values.redis.addr | trimPrefix ":" }}
+    {{- if $redisPort }}
+    {{- $ports = append $ports (int $redisPort) }}
+    {{- end }}
+    {{- end }}
+    - to:
+        - namespaceSelector: {}
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: "::/0"
+            except:
+              - "fe80::/10"
+              - "fd00:ec2::254/128"
+      ports:
+        {{- range $ports | uniq }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+    {{- with .Values.networkPolicy.egress.extraRules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 {{- end }}

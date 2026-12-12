@@ -156,7 +156,9 @@ func (f *Fetcher) Fetch(ctx context.Context, clientID string) (*Document, error)
 			if maxAge <= 0 {
 				shouldCache = false
 			} else {
-				ttl = maxAge
+				// The client chooses max-age, so a changed or withdrawn document is still re-read
+				// at least once a day.
+				ttl = min(maxAge, maxDocumentCacheTTL)
 			}
 		}
 		if shouldCache && f.cache != nil {
@@ -168,6 +170,9 @@ func (f *Fetcher) Fetch(ctx context.Context, clientID string) (*Document, error)
 
 	return &doc, nil
 }
+
+// maxDocumentCacheTTL caps the Cache-Control max-age a client metadata document may request.
+const maxDocumentCacheTTL = 24 * time.Hour
 
 func parseCacheControlMaxAge(header string) (time.Duration, bool) {
 	if header == "" {
@@ -181,6 +186,8 @@ func parseCacheControlMaxAge(header string) (time.Duration, bool) {
 			valStr = strings.Trim(valStr, "\"")
 			seconds, err := strconv.Atoi(valStr)
 			if err == nil {
+				// Bounded before the conversion so a huge value cannot overflow the duration.
+				seconds = min(seconds, int(maxDocumentCacheTTL/time.Second))
 				return time.Duration(seconds) * time.Second, true
 			}
 		}

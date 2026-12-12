@@ -23,7 +23,16 @@ var (
 	ErrPendingAuthNotFound = errors.New("pending auth request not found or expired")
 	// ErrAuthCodeNotFound is returned when an authorization code is invalid or expired.
 	ErrAuthCodeNotFound = errors.New("authorization code not found or expired")
+	// ErrTokenFamilyNotFound is returned when a refresh token family was revoked or has expired.
+	ErrTokenFamilyNotFound = errors.New("token family not found")
 )
+
+// DefaultMaxAccessTokenLifetime bounds how long an access token stays usable after it was issued,
+// however often its Grafana session is rotated.
+const DefaultMaxAccessTokenLifetime = 24 * time.Hour
+
+// DefaultMaxRefreshTokenLifetime is how long a login can keep refreshing, measured from the login.
+const DefaultMaxRefreshTokenLifetime = 30 * 24 * time.Hour
 
 const (
 	sessionKeyPrefix       = "mcp:session:"
@@ -33,12 +42,16 @@ const (
 	authCodeKeyPrefix      = "mcp:auth_code:"
 	mcpSessionKeyPrefix    = "mcp:mcp_session:"
 	rotationLockKeyPrefix  = "mcp:rotating:"
+	usedRefreshKeyPrefix   = "mcp:used_refresh:"
+	tokenFamilyKeyPrefix   = "mcp:token_family:"
 
 	hkdfInfoSession     = "mcp-session-encryption"
 	hkdfInfoRefresh     = "mcp-refresh-encryption"
 	hkdfInfoPendingAuth = "mcp-pending-auth-encryption"
 	hkdfInfoAuthCode    = "mcp-auth-code-encryption"
 	hkdfInfoMCPSession  = "mcp-mcp-session-encryption"
+	hkdfInfoUsedRefresh = "mcp-used-refresh-encryption"
+	hkdfInfoTokenFamily = "mcp-token-family-encryption"
 )
 
 // SessionData represents the user identity and Grafana session credentials.
@@ -56,6 +69,14 @@ type SessionData struct {
 	ExpiresAt            time.Time              `json:"expires_at"`
 	LastRotatedAt        time.Time              `json:"last_rotated_at,omitempty"`
 	SharedBrowserSession bool                   `json:"shared_browser_session,omitempty"`
+	// IssuedAt is when the current access token was issued. CreatedAt keeps the login time across
+	// refreshes, so the maximum access token lifetime is measured from IssuedAt.
+	IssuedAt time.Time `json:"issued_at,omitempty"`
+	// FamilyID links every token issued from one login, so they can be ended together.
+	FamilyID string `json:"family_id,omitempty"`
+	// FamilyStartedAt is when the login that started the token family began. The maximum refresh token
+	// lifetime is measured from it. It is zero for logins from before the setting existed.
+	FamilyStartedAt time.Time `json:"family_started_at,omitempty"`
 }
 
 // GrafanaUser represents user info returned by Grafana /api/user.
@@ -77,6 +98,10 @@ type PendingAuthRequest struct {
 	OriginalBrowserSession       string    `json:"original_browser_session,omitempty"`
 	OriginalBrowserSessionExpiry string    `json:"original_browser_session_expiry,omitempty"`
 	CreatedAt                    time.Time `json:"created_at"`
+	// AwaitingConsent marks a request the user has not approved yet; it is not usable by the callback.
+	AwaitingConsent bool `json:"awaiting_consent,omitempty"`
+	// Prompt is the prompt parameter of the authorization request, applied after approval.
+	Prompt string `json:"prompt,omitempty"`
 }
 
 // AuthCodeContext holds state associated with an issued authorization code.
@@ -91,6 +116,18 @@ type AuthCodeContext struct {
 	SharedBrowserSession bool         `json:"shared_browser_session,omitempty"`
 }
 
+// TokenFamily names the live tokens of one login.
+type TokenFamily struct {
+	AccessToken  string `json:"access_token"`
+	RefreshToken string `json:"refresh_token"`
+}
+
+// UsedRefreshToken records that a refresh token was already exchanged.
+type UsedRefreshToken struct {
+	FamilyID string    `json:"family_id"`
+	UsedAt   time.Time `json:"used_at"`
+}
+
 // SessionStore defines the interface for secure distributed session and OAuth state storage.
 type SessionStore interface {
 	SaveSession(ctx context.Context, token string, session *SessionData, ttl time.Duration) error
@@ -103,6 +140,14 @@ type SessionStore interface {
 	SaveRefreshToken(ctx context.Context, refreshToken string, token string, ttl time.Duration) error
 	GetTokenByRefreshToken(ctx context.Context, refreshToken string) (string, error)
 	DeleteRefreshToken(ctx context.Context, refreshToken string) error
+	UpdateRefreshGrafanaSession(ctx context.Context, refreshToken string, newGrafanaSession string) error
+
+	// Refresh token families (single-use rotation with reuse detection)
+	RotateRefreshToken(ctx context.Context, oldRefreshToken, familyID string, family TokenFamily, newFamily bool, ttl time.Duration) error
+	GetUsedRefreshToken(ctx context.Context, refreshToken string) (*UsedRefreshToken, error)
+	SaveTokenFamily(ctx context.Context, familyID string, family TokenFamily, ttl time.Duration) error
+	GetTokenFamily(ctx context.Context, familyID string) (*TokenFamily, error)
+	TakeTokenFamily(ctx context.Context, familyID string) (*TokenFamily, error)
 
 	// Distributed pending auth flows (login -> callback)
 	SavePendingAuth(ctx context.Context, state string, req *PendingAuthRequest, ttl time.Duration) error
@@ -128,8 +173,9 @@ type SessionStore interface {
 
 // RedisSessionStore implements SessionStore with Zero-Knowledge encryption in Redis.
 type RedisSessionStore struct {
-	client       redis.UniversalClient
-	masterSecret []byte
+	client            redis.UniversalClient
+	masterSecret      []byte
+	maxAccessLifetime time.Duration
 }
 
 // NewRedisSessionStore creates a new RedisSessionStore.
@@ -141,9 +187,37 @@ func NewRedisSessionStore(client redis.UniversalClient, masterSecret []byte) (*R
 		return nil, errors.New("master secret must be at least 16 bytes when provided")
 	}
 	return &RedisSessionStore{
-		client:       client,
-		masterSecret: masterSecret,
+		client:            client,
+		masterSecret:      masterSecret,
+		maxAccessLifetime: DefaultMaxAccessTokenLifetime,
 	}, nil
+}
+
+// SetMaxAccessTokenLifetime changes the maximum access token lifetime. It must be called before the
+// store is used; a non-positive value keeps the current one.
+func (s *RedisSessionStore) SetMaxAccessTokenLifetime(d time.Duration) {
+	if d > 0 {
+		s.maxAccessLifetime = d
+	}
+}
+
+// accessDeadline returns the time after which the access token of session is no longer usable, or the
+// zero time when the session records no time at all.
+//
+// A session written before issue times existed has no IssuedAt, and its CreatedAt is the original
+// login, not the issue of the current token (refreshes kept it). It keeps the expiry it was written
+// with instead, so existing tokens do not all end at the upgrade; rotation cannot extend it, and the
+// refresh that follows records an issue time.
+func (s *RedisSessionStore) accessDeadline(session *SessionData) time.Time {
+	switch {
+	case !session.IssuedAt.IsZero():
+		return session.IssuedAt.Add(s.maxAccessLifetime)
+	case !session.ExpiresAt.IsZero():
+		return session.ExpiresAt
+	case !session.CreatedAt.IsZero():
+		return session.CreatedAt.Add(s.maxAccessLifetime)
+	}
+	return time.Time{}
 }
 
 // Client returns the underlying Redis UniversalClient.
@@ -215,6 +289,9 @@ func (s *RedisSessionStore) openSession(token string, encrypted []byte) (*Sessio
 		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
 	}
 	if !session.ExpiresAt.IsZero() && time.Now().After(session.ExpiresAt) {
+		return nil, ErrSessionExpired
+	}
+	if deadline := s.accessDeadline(&session); !deadline.IsZero() && time.Now().After(deadline) {
 		return nil, ErrSessionExpired
 	}
 	return &session, nil
@@ -295,6 +372,13 @@ func (s *RedisSessionStore) compareAndSetGrafanaSession(ctx context.Context, tok
 			ttl = 2 * time.Hour
 		}
 	}
+	// Rotation slides the expiry, but never past the maximum access token lifetime.
+	if deadline := s.accessDeadline(session); !deadline.IsZero() {
+		ttl = min(ttl, time.Until(deadline))
+		if ttl <= 0 {
+			return nil, ErrSessionExpired
+		}
+	}
 	session.ExpiresAt = time.Now().Add(ttl)
 
 	updated, err := s.sealSession(token, session)
@@ -355,6 +439,196 @@ func (s *RedisSessionStore) saveRefreshTokenSession(ctx context.Context, refresh
 		return fmt.Errorf("redis set refresh session failed: %w", err)
 	}
 
+	return nil
+}
+
+// UpdateRefreshGrafanaSession replaces the Grafana session cookie held by a refresh session, keeping
+// its remaining TTL. It is used when the access session ended while a rotation was in flight, so the
+// refresh token keeps the live cookie. A consumed or revoked refresh token is never recreated.
+func (s *RedisSessionStore) UpdateRefreshGrafanaSession(ctx context.Context, refreshToken string, newGrafanaSession string) error {
+	redisKey := refreshKeyPrefix + crypto.HashTokenKey(refreshToken, s.masterSecret)
+	for attempt := 0; attempt < maxUpdateGrafanaSessionAttempts; attempt++ {
+		current, err := s.client.Get(ctx, redisKey).Bytes()
+		if errors.Is(err, redis.Nil) {
+			return ErrInvalidRefreshToken
+		} else if err != nil {
+			return fmt.Errorf("redis get refresh session failed: %w", err)
+		}
+		var session SessionData
+		if err := s.open(refreshToken, hkdfInfoRefresh, current, &session); err != nil {
+			return err
+		}
+		session.GrafanaSession = newGrafanaSession
+		session.LastRotatedAt = time.Now()
+		updated, err := s.seal(refreshToken, hkdfInfoRefresh, sessionToMap(&session))
+		if err != nil {
+			return err
+		}
+		ttlMillis := s.client.PTTL(ctx, redisKey).Val().Milliseconds()
+		if ttlMillis < 1 {
+			return ErrInvalidRefreshToken
+		}
+		res, err := compareAndSetSessionScript.Run(ctx, s.client, []string{redisKey}, current, updated, ttlMillis).Int()
+		if err != nil {
+			return fmt.Errorf("redis compare-and-set refresh session failed: %w", err)
+		}
+		switch res {
+		case 1:
+			return nil
+		case 0:
+			return ErrInvalidRefreshToken
+		}
+	}
+	return errSessionChanged
+}
+
+// rotateRefreshTokenScript consumes the refresh session KEYS[1], records it as used under KEYS[2]
+// (value ARGV[1]) and writes the family KEYS[3] (value ARGV[2]), all with TTL ARGV[3] in ms. It
+// returns 0 when the refresh session is gone and -1 when the family was revoked and ARGV[4] does not
+// ask for a new one.
+var rotateRefreshTokenScript = redis.NewScript(`
+	if redis.call('EXISTS', KEYS[1]) == 0 then
+		return 0
+	end
+	if ARGV[4] ~= '1' and redis.call('EXISTS', KEYS[3]) == 0 then
+		return -1
+	end
+	redis.call('DEL', KEYS[1])
+	redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[3])
+	redis.call('SET', KEYS[3], ARGV[2], 'PX', ARGV[3])
+	return 1
+`)
+
+// RotateRefreshToken atomically consumes oldRefreshToken, remembers it as used for ttl and points its
+// family at the new tokens. It returns ErrInvalidRefreshToken when the old token was already consumed
+// or revoked, and ErrTokenFamilyNotFound when the family was revoked and newFamily is false.
+func (s *RedisSessionStore) RotateRefreshToken(ctx context.Context, oldRefreshToken, familyID string, family TokenFamily, newFamily bool, ttl time.Duration) error {
+	used, err := s.seal(oldRefreshToken, hkdfInfoUsedRefresh, UsedRefreshToken{FamilyID: familyID, UsedAt: time.Now()})
+	if err != nil {
+		return err
+	}
+	sealedFamily, err := s.seal(familyID, hkdfInfoTokenFamily, family)
+	if err != nil {
+		return err
+	}
+	create := "0"
+	if newFamily {
+		create = "1"
+	}
+	keys := []string{
+		refreshKeyPrefix + crypto.HashTokenKey(oldRefreshToken, s.masterSecret),
+		usedRefreshKeyPrefix + crypto.HashTokenKey(oldRefreshToken, s.masterSecret),
+		s.familyKey(familyID),
+	}
+	res, err := rotateRefreshTokenScript.Run(ctx, s.client, keys, used, sealedFamily, max(ttl.Milliseconds(), 1), create).Int()
+	if err != nil {
+		return fmt.Errorf("redis rotate refresh token failed: %w", err)
+	}
+	switch res {
+	case 1:
+		return nil
+	case 0:
+		return ErrInvalidRefreshToken
+	default:
+		return ErrTokenFamilyNotFound
+	}
+}
+
+// GetUsedRefreshToken reports a refresh token that was already exchanged, or ErrInvalidRefreshToken.
+func (s *RedisSessionStore) GetUsedRefreshToken(ctx context.Context, refreshToken string) (*UsedRefreshToken, error) {
+	data, err := s.client.Get(ctx, usedRefreshKeyPrefix+crypto.HashTokenKey(refreshToken, s.masterSecret)).Bytes()
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrInvalidRefreshToken
+	} else if err != nil {
+		return nil, fmt.Errorf("redis get used refresh token failed: %w", err)
+	}
+	var used UsedRefreshToken
+	if err := s.open(refreshToken, hkdfInfoUsedRefresh, data, &used); err != nil {
+		return nil, err
+	}
+	return &used, nil
+}
+
+func (s *RedisSessionStore) familyKey(familyID string) string {
+	return tokenFamilyKeyPrefix + crypto.HashTokenKey(familyID, s.masterSecret)
+}
+
+// SaveTokenFamily records the live tokens of a new login.
+func (s *RedisSessionStore) SaveTokenFamily(ctx context.Context, familyID string, family TokenFamily, ttl time.Duration) error {
+	sealed, err := s.seal(familyID, hkdfInfoTokenFamily, family)
+	if err != nil {
+		return err
+	}
+	if err := s.client.Set(ctx, s.familyKey(familyID), sealed, ttl).Err(); err != nil {
+		return fmt.Errorf("redis set token family failed: %w", err)
+	}
+	return nil
+}
+
+// GetTokenFamily returns the live tokens of a family, or ErrTokenFamilyNotFound.
+func (s *RedisSessionStore) GetTokenFamily(ctx context.Context, familyID string) (*TokenFamily, error) {
+	data, err := s.client.Get(ctx, s.familyKey(familyID)).Bytes()
+	return s.openFamily(familyID, data, err)
+}
+
+// TakeTokenFamily atomically removes and returns a family, so no later rotation can extend it.
+func (s *RedisSessionStore) TakeTokenFamily(ctx context.Context, familyID string) (*TokenFamily, error) {
+	res, err := getAndDeleteScript.Run(ctx, s.client, []string{s.familyKey(familyID)}).Text()
+	return s.openFamily(familyID, []byte(res), err)
+}
+
+func (s *RedisSessionStore) openFamily(familyID string, data []byte, err error) (*TokenFamily, error) {
+	if errors.Is(err, redis.Nil) {
+		return nil, ErrTokenFamilyNotFound
+	} else if err != nil {
+		return nil, fmt.Errorf("redis get token family failed: %w", err)
+	}
+	var family TokenFamily
+	if err := s.open(familyID, hkdfInfoTokenFamily, data, &family); err != nil {
+		return nil, err
+	}
+	return &family, nil
+}
+
+// getAndDeleteScript is an atomic GETDEL compatible with all Redis and Miniredis versions.
+var getAndDeleteScript = redis.NewScript(`
+	local val = redis.call('GET', KEYS[1])
+	if val then
+		redis.call('DEL', KEYS[1])
+	end
+	return val
+`)
+
+// seal encrypts the JSON form of v under a key derived from secretToken for the given purpose.
+func (s *RedisSessionStore) seal(secretToken, purpose string, v any) ([]byte, error) {
+	encKey, err := crypto.DeriveKeyHKDF(secretToken, s.masterSecret, []byte(purpose))
+	if err != nil {
+		return nil, fmt.Errorf("failed to derive encryption key: %w", err)
+	}
+	payload, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal record: %w", err)
+	}
+	encrypted, err := crypto.Encrypt(payload, encKey)
+	if err != nil {
+		return nil, fmt.Errorf("failed to encrypt record: %w", err)
+	}
+	return encrypted, nil
+}
+
+// open reverses seal into v.
+func (s *RedisSessionStore) open(secretToken, purpose string, data []byte, v any) error {
+	encKey, err := crypto.DeriveKeyHKDF(secretToken, s.masterSecret, []byte(purpose))
+	if err != nil {
+		return fmt.Errorf("failed to derive encryption key: %w", err)
+	}
+	decrypted, err := crypto.Decrypt(data, encKey)
+	if err != nil {
+		return fmt.Errorf("failed to decrypt record: %w", err)
+	}
+	if err := json.Unmarshal(decrypted, v); err != nil {
+		return fmt.Errorf("failed to unmarshal record: %w", err)
+	}
 	return nil
 }
 
@@ -767,6 +1041,15 @@ func sessionToMap(s *SessionData) map[string]any {
 	}
 	if !s.LastRotatedAt.IsZero() {
 		m["last_rotated_at"] = s.LastRotatedAt
+	}
+	if !s.IssuedAt.IsZero() {
+		m["issued_at"] = s.IssuedAt
+	}
+	if s.FamilyID != "" {
+		m["family_id"] = s.FamilyID
+	}
+	if !s.FamilyStartedAt.IsZero() {
+		m["family_started_at"] = s.FamilyStartedAt
 	}
 	return m
 }

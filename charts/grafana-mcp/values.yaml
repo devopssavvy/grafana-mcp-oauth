@@ -47,14 +47,43 @@ imagePullSecrets: []
 # -- OAuth Proxy specific configuration
 oauthProxy:
   # -- Public Base URL for the MCP server (e.g. "https://mcp.company.com").
-  # Used in RFC 9728 OAuth discovery documents.
+  # Used in RFC 9728 OAuth discovery documents. Required, with https://, when `ingress.enabled` or
+  # `httpRoute.enabled` is true.
   baseUrl: ""
+
+  # -- Maximum usable lifetime of an access token counted from its issue (Go duration), rendered as
+  # MAX_ACCESS_TOKEN_LIFETIME. After it passes the client uses its refresh token.
+  maxAccessTokenLifetime: "24h"
+
+  # -- Longest a login can keep refreshing (Go duration), counted from the login and rendered as
+  # MAX_REFRESH_TOKEN_LIFETIME. After it the refresh fails with invalid_grant and the client starts a new
+  # authorization. Between 1s and 87600h. The window of one refresh token (REFRESH_TTL_DAYS, default 30)
+  # has no chart value; set it through `oauthProxy.extraEnv`.
+  maxRefreshTokenLifetime: "720h"
+
+  # -- Show a page naming the client and redirect URI, with an explicit Approve button, before a client
+  # is authorized (OAUTH_CONSENT_ENABLED).
+  consentEnabled: true
+
+  # -- IP addresses or CIDRs of the proxies in front of the gateway, rendered as TRUSTED_PROXIES. Set this
+  # behind an ingress or gateway: without it all clients share the rate limit of the proxy's address.
+  trustedProxies: []
+  # trustedProxies:
+  #   - 10.0.0.0/8
 
   # -- Public URL for Grafana login (defaults to grafana.url if empty)
   grafanaPublicUrl: ""
 
   # -- Internal address used for cross-replica peer forwarding (defaults to http://$(POD_IP):8080)
   instanceUrl: ""
+
+  # Replaying a request to the replica that owns its MCP session. Off by default.
+  peerForwarding:
+    # -- Rendered as PEER_FORWARDING_ENABLED. Needed only when the upstream issues MCP session IDs
+    # (mcp-grafana over SSE) and replicas are not selected by MCP session ID. A forwarded request
+    # carries the bearer token over the scheme of `instanceUrl`, plain HTTP by default: protect that
+    # traffic with a service mesh or TLS terminator, or use sticky routing instead.
+    enabled: false
 
   # -- Master encryption secret (minimum 16 bytes).
   # If left empty, runs in Zero-Knowledge Client-Derived Key mode (RFC 5869),
@@ -99,8 +128,9 @@ mcpGrafana:
   image:
     # -- Stock Grafana MCP container image repository
     repository: grafana/mcp-grafana
-    # -- Stock Grafana MCP image tag (use specific stable release tag, e.g. "2.3.0")
-    tag: "2.3.0"
+    # -- Stock Grafana MCP image tag (use specific stable release tag, e.g. "2.3.0"), optionally with a
+    # digest ("2.3.0@sha256:...")
+    tag: "2.3.0@sha256:c27248b5919d09d64ea273ca1b128b32902c6796f6e2dfcd11849d4f1363f9ed"
     # -- Image pull policy
     pullPolicy: IfNotPresent
 
@@ -239,8 +269,25 @@ valkey:
 # Kubernetes NetworkPolicy Configuration
 # ==============================================================================
 networkPolicy:
-  # -- Enable NetworkPolicy restricting Valkey ingress strictly to proxy pods
+  # -- Enable NetworkPolicies restricting Valkey ingress to proxy pods and the proxy pods' egress
   enabled: true
+  egress:
+    # -- TCP ports the proxy pods may reach, in the cluster or outside it, except link-local addresses
+    # (cloud metadata). These cover Grafana and the HTTPS client metadata documents of CIMD. The ports of
+    # `grafana.url` and of an external `redis.addr` are added automatically. NetworkPolicy matches the
+    # destination pod's port, not the Service port: add it here if Grafana's pods listen elsewhere.
+    ports:
+      - 80
+      - 443
+      - 3000
+      - 8443
+    # -- Ports DNS is allowed on, over UDP and TCP, to any destination. NetworkPolicy matches the
+    # destination pod's port, so a cluster whose DNS pods listen elsewhere lists that port too
+    # (OpenShift: [53, 5353]).
+    dnsPorts:
+      - 53
+    # -- Additional egress rules (NetworkPolicyEgressRule objects)
+    extraRules: []
 
 # ==============================================================================
 # Service & Ingress Configuration

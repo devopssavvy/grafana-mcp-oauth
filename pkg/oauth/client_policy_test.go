@@ -71,6 +71,7 @@ func newPolicyEnv(t *testing.T, protocols clients.Protocols, mutate ...func(*oau
 	require.NoError(t, err)
 
 	cfg := oauth.Config{
+		DisableConsent:        true,
 		BaseURL:               "http://localhost:8080",
 		GrafanaURL:            mockGrafana.URL,
 		GrafanaPublicURL:      mockGrafana.URL,

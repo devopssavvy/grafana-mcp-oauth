@@ -19,6 +19,8 @@ import threading
 import urllib.parse
 import requests
 
+from e2e_common import grafana_admin_password, login_and_approve
+
 ENVOY_BASE_URL = "http://localhost:8080"
 MCP_ENDPOINT = f"{ENVOY_BASE_URL}/mcp"
 
@@ -65,7 +67,7 @@ def run_test():
     session = requests.Session()
     login_resp = session.post(
         f"{ENVOY_BASE_URL}/login",
-        json={"user": "admin", "password": "admin"},
+        json={"user": "admin", "password": grafana_admin_password()},
         headers={"Content-Type": "application/json"}
     )
     if login_resp.status_code != 200:
@@ -73,7 +75,7 @@ def run_test():
         sys.exit(1)
     
     grafana_session = session.cookies.get("grafana_session")
-    print(f"Obtained Grafana session cookie: {grafana_session[:8]}... (Length: {len(grafana_session)})")
+    print(f"Obtained Grafana session cookie (length {len(grafana_session)})")
 
     print("\n================================================================================")
     print("Step 2: Performing PKCE Authorization Code Grant flow")
@@ -96,12 +98,12 @@ def run_test():
         "state": state,
     })
     auth_url = f"{ENVOY_BASE_URL}/mcp/auth/login?{auth_query}"
-    auth_resp = session.get(auth_url, allow_redirects=True, timeout=10)
+    login_and_approve(session, auth_url)
     if not callback_event.wait(timeout=10):
         print("FAILED: Did not receive authorization code callback")
         sys.exit(1)
 
-    print(f"Received Authorization Code: {auth_code_received[:12]}...")
+    print(f"Received authorization code (length {len(auth_code_received)})")
 
     # Exchange code for token
     token_resp = requests.post(
@@ -121,7 +123,7 @@ def run_test():
 
     token_data = token_resp.json()
     bearer_token = token_data["access_token"]
-    print(f"Obtained MCP Bearer Token: {bearer_token[:15]}... Expires in: {token_data.get('expires_in')}s")
+    print(f"Obtained MCP bearer token (length {len(bearer_token)}). Expires in: {token_data.get('expires_in')}s")
 
     print("\n================================================================================")
     print("Step 3: MCP Initialize via Streamable HTTP (POST /mcp)")
@@ -265,7 +267,7 @@ def run_test():
         "state": state2,
     })
     auth_url2 = f"{ENVOY_BASE_URL}/mcp/auth/login?{auth_query2}"
-    session.get(auth_url2, allow_redirects=True, timeout=10)
+    login_and_approve(session, auth_url2)
     if not callback_event.wait(timeout=10):
         print("FAILED: Re-auth callback timeout")
         sys.exit(1)
@@ -286,7 +288,7 @@ def run_test():
         sys.exit(1)
     
     bearer_token2 = token_resp2.json()["access_token"]
-    print(f"Obtained Re-authed Bearer Token: {bearer_token2[:15]}...")
+    print(f"Obtained re-authed bearer token (length {len(bearer_token2)})")
 
     # Now invoke tools with the new token
     reauth_headers = {

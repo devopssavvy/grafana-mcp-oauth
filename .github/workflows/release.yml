@@ -25,8 +25,16 @@ env:
   IMAGE_NAME: devopssavvy/grafana-mcp-oauth
 
 jobs:
+  security:
+    name: Security Scan
+    uses: ./.github/workflows/security.yml
+    permissions:
+      contents: read
+      security-events: write
+
   build:
     name: Build (${{ matrix.platform }})
+    needs: security
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -87,6 +95,10 @@ jobs:
     name: Merge Manifests & Publish
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # keyless image signing
     steps:
       - name: Download all platform digests
         uses: actions/download-artifact@cc203385981b70ca67e1cc392babf9cc229d5806 # v4.1.9
@@ -163,3 +175,14 @@ jobs:
           FIRST_TAG=$(head -n 1 <<< "$TAGS")
           echo "Inspecting multi-arch manifest for: $FIRST_TAG"
           docker buildx imagetools inspect "$FIRST_TAG"
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign the published images
+        env:
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          FIRST_TAG=$(head -n 1 <<< "$TAGS")
+          DIGEST=$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{.Manifest.Digest}}')
+          cosign sign --yes --recursive "${REGISTRY}/${IMAGE_NAME}@${DIGEST}"
