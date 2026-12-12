@@ -1,6 +1,10 @@
 package oauth
 
-import "unicode/utf8"
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"unicode/utf8"
+)
 
 // maxLoggedValueBytes bounds request-supplied strings written to logs, so that an unauthenticated
 // caller cannot inflate log volume with oversized client_id or redirect_uri values.
@@ -20,4 +24,14 @@ func BoundedLogValue(s string) string {
 		cut--
 	}
 	return s[:cut] + truncatedLogMarker
+}
+
+// LogRef returns a short, non-reversible reference for a high-entropy identifier (session ID, state),
+// so log lines about it can be correlated without recording the identifier itself.
+func LogRef(identifier string) string {
+	if identifier == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(identifier))
+	return hex.EncodeToString(sum[:6])
 }

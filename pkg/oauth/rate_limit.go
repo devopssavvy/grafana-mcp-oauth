@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -15,6 +16,7 @@ import (
 // RateLimiter defines the interface for distributed rate limiting.
 type RateLimiter interface {
 	Allow(ctx context.Context, ip string) bool
+	Check(ctx context.Context, ip string) (bool, error)
 	Close()
 }
 
@@ -65,11 +67,14 @@ func NewRedisRateLimiter(client redis.UniversalClient, prefix string, maxReqs in
 	}
 }
 
-// Allow atomically checks and increments the request counter in Redis for the given IP.
-// If Redis is nil or fails, it fails open to prevent blocking legitimate authentication traffic.
-func (r *RedisRateLimiter) Allow(ctx context.Context, ip string) bool {
-	if r == nil || r.client == nil || ip == "" {
-		return true
+// Check atomically counts a request from ip and reports whether it is within the limit. It returns an
+// error when Redis cannot be consulted; callers must then reject the request.
+func (r *RedisRateLimiter) Check(ctx context.Context, ip string) (bool, error) {
+	if r == nil || r.client == nil {
+		return false, errors.New("rate limiter has no Redis client")
+	}
+	if ip == "" {
+		return true, nil
 	}
 	key := fmt.Sprintf("%s:%s", r.prefix, ip)
 	windowSecs := int(r.window.Seconds())
@@ -79,18 +84,27 @@ func (r *RedisRateLimiter) Allow(ctx context.Context, ip string) bool {
 
 	res, err := r.script.Run(ctx, r.client, []string{key}, r.maxReqs, windowSecs).Int()
 	if err != nil {
-		if r.logger != nil {
-			r.logger.Warn("Redis rate limit check failed; failing open", "error", err, "ip", ip, "key", key)
-		}
-		return true
+		return false, fmt.Errorf("rate limit check failed: %w", err)
 	}
-	return res == 1
+	return res == 1, nil
+}
+
+// Allow is Check for callers that only need the decision: it fails closed.
+func (r *RedisRateLimiter) Allow(ctx context.Context, ip string) bool {
+	allowed, err := r.Check(ctx, ip)
+	if err != nil && r != nil && r.logger != nil {
+		r.logger.Warn("Rate limit check failed; rejecting the request", "error", err)
+	}
+	return allowed
 }
 
 // Close is a no-op for RedisRateLimiter as Redis TTL handles expiration without local background goroutines.
 func (r *RedisRateLimiter) Close() {}
 
-// ExtractClientIP extracts the client IP from RemoteAddr, or from X-Forwarded-For / X-Real-IP if RemoteAddr is a trusted proxy.
+// ExtractClientIP returns the address rate limits are keyed on. It is the peer address, unless the peer
+// is a trusted proxy: then it is the first address from the right of X-Forwarded-For that is not itself
+// a trusted proxy (entries further left are supplied by the client), or X-Real-IP when there is no
+// X-Forwarded-For.
 func ExtractClientIP(r *http.Request, trustedProxies ...[]*net.IPNet) string {
 	remoteIPStr, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || remoteIPStr == "" {
@@ -104,24 +118,35 @@ func ExtractClientIP(r *http.Request, trustedProxies ...[]*net.IPNet) string {
 	}
 
 	// Only inspect forwarded headers if remote peer is explicitly in trustedProxies
-	if remoteIP != nil && isTrustedPeer(remoteIP, proxies) {
-		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			parts := strings.Split(xff, ",")
-			if len(parts) > 0 {
-				ip := strings.TrimSpace(parts[0])
-				if net.ParseIP(ip) != nil {
-					return ip
-				}
+	if remoteIP == nil || !isTrustedPeer(remoteIP, proxies) {
+		return remoteIPStr
+	}
+
+	if values := r.Header.Values("X-Forwarded-For"); len(values) > 0 {
+		hops := strings.Split(strings.Join(values, ","), ",")
+		for i := len(hops) - 1; i >= 0; i-- {
+			ip := parseForwardedIP(hops[i])
+			if ip == nil {
+				return remoteIPStr
 			}
-		}
-		if xri := r.Header.Get("X-Real-IP"); xri != "" {
-			if net.ParseIP(xri) != nil {
-				return xri
+			if i == 0 || !isTrustedPeer(ip, proxies) {
+				return ip.String()
 			}
 		}
 	}
-
+	if ip := parseForwardedIP(r.Header.Get("X-Real-IP")); ip != nil {
+		return ip.String()
+	}
 	return remoteIPStr
+}
+
+// parseForwardedIP parses one forwarded address, with or without a port.
+func parseForwardedIP(value string) net.IP {
+	value = strings.TrimSpace(value)
+	if host, _, err := net.SplitHostPort(value); err == nil {
+		value = host
+	}
+	return net.ParseIP(value)
 }
 
 func isTrustedPeer(ip net.IP, trustedProxies []*net.IPNet) bool {

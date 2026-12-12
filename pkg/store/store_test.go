@@ -538,3 +538,129 @@ func TestStore_MCPSessionRegistry(t *testing.T) {
 	_, err = pod1Store.GetMCPSession(ctx, "to_delete")
 	assert.ErrorIs(t, err, store.ErrSessionNotFound)
 }
+
+func TestStore_MaxAccessTokenLifetime(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	st, err := store.NewRedisSessionStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), nil)
+	require.NoError(t, err)
+	st.SetMaxAccessTokenLifetime(time.Hour)
+
+	save := func(token string, session store.SessionData) {
+		session.ExpiresAt = time.Now().Add(time.Hour)
+		require.NoError(t, st.SaveSession(ctx, token, &session, time.Hour))
+	}
+
+	t.Run("rotation never slides past the deadline", func(t *testing.T) {
+		issued := time.Now().Add(-50 * time.Minute)
+		save("near", store.SessionData{IssuedAt: issued, CreatedAt: issued.Add(-48 * time.Hour)})
+		require.NoError(t, st.UpdateGrafanaSession(ctx, "near", "gs2", 2*time.Hour))
+
+		got, err := st.GetSession(ctx, "near")
+		require.NoError(t, err, "the maximum is measured from the issue time, not from the login")
+		assert.WithinDuration(t, issued.Add(time.Hour), got.ExpiresAt, time.Second)
+		assert.True(t, got.IssuedAt.Equal(issued), "the issue time survives rotation")
+	})
+
+	t.Run("past the deadline the session is expired", func(t *testing.T) {
+		save("old", store.SessionData{IssuedAt: time.Now().Add(-61 * time.Minute)})
+		_, err := st.GetSession(ctx, "old")
+		assert.ErrorIs(t, err, store.ErrSessionExpired)
+		assert.ErrorIs(t, st.UpdateGrafanaSession(ctx, "old", "gs2", time.Hour), store.ErrSessionExpired)
+	})
+
+	t.Run("sessions without an issue time keep the expiry they were written with", func(t *testing.T) {
+		// Written before issue times existed: a 72 hour old login whose access token was issued
+		// 10 minutes ago. It must not die at the upgrade just because the login is old.
+		save("legacy", store.SessionData{CreatedAt: time.Now().Add(-72 * time.Hour)})
+		got, err := st.GetSession(ctx, "legacy")
+		require.NoError(t, err)
+		assert.WithinDuration(t, time.Now().Add(time.Hour), got.ExpiresAt, 5*time.Second)
+
+		// Rotation cannot slide it past that expiry either
+		require.NoError(t, st.UpdateGrafanaSession(ctx, "legacy", "gs2", 24*time.Hour))
+		got, err = st.GetSession(ctx, "legacy")
+		require.NoError(t, err)
+		assert.WithinDuration(t, time.Now().Add(time.Hour), got.ExpiresAt, 5*time.Second)
+		assert.Equal(t, "gs2", got.GrafanaSession)
+	})
+
+	t.Run("a legacy session ends at its own expiry", func(t *testing.T) {
+		require.NoError(t, st.SaveSession(ctx, "legacy-ending", &store.SessionData{
+			CreatedAt: time.Now().Add(-72 * time.Hour), ExpiresAt: time.Now().Add(150 * time.Millisecond),
+		}, time.Hour))
+		_, err := st.GetSession(ctx, "legacy-ending")
+		require.NoError(t, err)
+		time.Sleep(200 * time.Millisecond)
+		_, err = st.GetSession(ctx, "legacy-ending")
+		assert.ErrorIs(t, err, store.ErrSessionExpired)
+	})
+
+	t.Run("a session with no times at all is measured from its creation", func(t *testing.T) {
+		require.NoError(t, st.SaveSession(ctx, "no-expiry", &store.SessionData{CreatedAt: time.Now().Add(-2 * time.Hour)}, time.Hour))
+		_, err := st.GetSession(ctx, "no-expiry")
+		assert.ErrorIs(t, err, store.ErrSessionExpired)
+	})
+
+	t.Run("the refresh session is not bounded by the access token lifetime", func(t *testing.T) {
+		require.NoError(t, st.SaveRefreshTokenSession(ctx, "rt", &store.SessionData{IssuedAt: time.Now().Add(-48 * time.Hour), FamilyID: "fam"}, time.Hour))
+		got, err := st.GetRefreshSession(ctx, "rt")
+		require.NoError(t, err)
+		assert.Equal(t, "fam", got.FamilyID)
+	})
+
+	t.Run("the start of the login survives storage and a cookie update", func(t *testing.T) {
+		start := time.Now().Add(-5 * 24 * time.Hour).Truncate(time.Second)
+		require.NoError(t, st.SaveRefreshTokenSession(ctx, "rt-start", &store.SessionData{FamilyStartedAt: start, GrafanaSession: "a"}, time.Hour))
+		require.NoError(t, st.UpdateRefreshGrafanaSession(ctx, "rt-start", "b"))
+		got, err := st.GetRefreshSession(ctx, "rt-start")
+		require.NoError(t, err)
+		assert.True(t, start.Equal(got.FamilyStartedAt))
+
+		require.NoError(t, st.SaveRefreshTokenSession(ctx, "rt-legacy", &store.SessionData{GrafanaSession: "a"}, time.Hour))
+		got, err = st.GetRefreshSession(ctx, "rt-legacy")
+		require.NoError(t, err)
+		assert.True(t, got.FamilyStartedAt.IsZero(), "a login without a start time stays without one")
+	})
+}
+
+func TestStore_RefreshTokenRotationAndFamily(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	st, err := store.NewRedisSessionStore(redis.NewClient(&redis.Options{Addr: mr.Addr()}), nil)
+	require.NoError(t, err)
+
+	require.NoError(t, st.SaveRefreshTokenSession(ctx, "refresh-plain-1", &store.SessionData{GrafanaSession: "cookie-plain-1", FamilyID: "family-id-plain"}, time.Hour))
+	require.NoError(t, st.SaveTokenFamily(ctx, "family-id-plain", store.TokenFamily{AccessToken: "access-plain-1", RefreshToken: "refresh-plain-1"}, time.Hour))
+
+	require.NoError(t, st.UpdateRefreshGrafanaSession(ctx, "refresh-plain-1", "cookie-plain-2"))
+	got, err := st.GetRefreshSession(ctx, "refresh-plain-1")
+	require.NoError(t, err)
+	assert.Equal(t, "cookie-plain-2", got.GrafanaSession)
+
+	next := store.TokenFamily{AccessToken: "access-plain-2", RefreshToken: "refresh-plain-2"}
+	require.NoError(t, st.RotateRefreshToken(ctx, "refresh-plain-1", "family-id-plain", next, false, time.Hour))
+	assert.ErrorIs(t, st.RotateRefreshToken(ctx, "refresh-plain-1", "family-id-plain", next, false, time.Hour), store.ErrInvalidRefreshToken, "single use")
+	assert.ErrorIs(t, st.UpdateRefreshGrafanaSession(ctx, "refresh-plain-1", "gs3"), store.ErrInvalidRefreshToken, "never recreated")
+
+	used, err := st.GetUsedRefreshToken(ctx, "refresh-plain-1")
+	require.NoError(t, err)
+	assert.Equal(t, "family-id-plain", used.FamilyID)
+
+	for _, key := range mr.Keys() {
+		value, err := mr.Get(key)
+		require.NoError(t, err)
+		for _, secret := range []string{"family-id-plain", "refresh-plain", "access-plain", "cookie-plain"} {
+			assert.NotContains(t, key+value, secret, "stored records must be hashed and encrypted")
+		}
+	}
+
+	taken, err := st.TakeTokenFamily(ctx, "family-id-plain")
+	require.NoError(t, err)
+	assert.Equal(t, next, *taken)
+	_, err = st.TakeTokenFamily(ctx, "family-id-plain")
+	assert.ErrorIs(t, err, store.ErrTokenFamilyNotFound)
+
+	require.NoError(t, st.SaveRefreshTokenSession(ctx, "refresh-plain-2", &store.SessionData{FamilyID: "family-id-plain"}, time.Hour))
+	assert.ErrorIs(t, st.RotateRefreshToken(ctx, "refresh-plain-2", "family-id-plain", next, false, time.Hour), store.ErrTokenFamilyNotFound, "a revoked family is never revived")
+}
