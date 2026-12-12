@@ -1,0 +1,3 @@
+# Fake token used by a unit test (pkg/store/store_test.go, TestStore_SaveAndGetSession).
+# It is flagged in repository history by the generic-api-key rule and is not a credential.
+bd2abdf60cb6f145ae9c06ccfa050ec825319031:pkg/store/store_test.go:generic-api-key:32
