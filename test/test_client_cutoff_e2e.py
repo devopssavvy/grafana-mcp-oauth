@@ -44,6 +44,8 @@ from datetime import datetime, timezone
 
 import requests
 
+from e2e_common import approve_consent, grafana_admin_password
+
 # Cookies are bound to localhost because GRAFANA_PUBLIC_URL=http://localhost:8080.
 BASE = "http://localhost:8080"
 MCP_ENDPOINT = f"{BASE}/mcp"
@@ -132,8 +134,9 @@ def new_pkce():
     return code_verifier, code_challenge
 
 
-def login_grafana(username="admin", password="admin"):
+def login_grafana(username="admin", password=None):
     """Logs into Grafana via Envoy and returns a requests.Session holding grafana_session."""
+    password = password or grafana_admin_password()
     s = requests.Session()
     resp = s.post(
         f"{BASE}/login",
@@ -169,12 +172,12 @@ def follow_login(session, url, redirect_uri):
     current = url
     for hop in range(MAX_REDIRECT_HOPS):
         resp = session.get(current, allow_redirects=False, timeout=TIMEOUT)
-        if resp.status_code not in (301, 302, 303, 307, 308):
+        if hop == 0:
+            nxt = approve_consent(session, resp, TIMEOUT)
+        elif resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            nxt = urllib.parse.urljoin(current, resp.headers["Location"])
+        else:
             fail(f"Login chain stopped at hop {hop} ({current.split('?')[0]}): {describe(resp)}")
-        location = resp.headers.get("Location")
-        if not location:
-            fail(f"Redirect at hop {hop} ({current.split('?')[0]}) has no Location header")
-        nxt = urllib.parse.urljoin(current, location)
         if nxt.startswith(redirect_uri):
             params = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
             code = params.get("code", [None])[0]

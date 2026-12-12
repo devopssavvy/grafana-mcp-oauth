@@ -10,6 +10,8 @@ import threading
 import urllib.parse
 import requests
 
+from e2e_common import orca_login_and_approve
+
 MCP_BASE_URL = "http://127.0.0.1:8080/mcp"
 LOOPBACK_PORT = 54321
 REDIRECT_URI = f"http://127.0.0.1:{LOOPBACK_PORT}/callback"
@@ -18,6 +20,9 @@ auth_code_received = None
 callback_event = threading.Event()
 
 class CallbackHandler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass  # the request line carries the authorization code
+
     def do_GET(self):
         global auth_code_received
         parsed = urllib.parse.urlparse(self.path)
@@ -111,26 +116,22 @@ def main():
     print(f"\n[4] OPENING ORCA BROWSER FOR USER LOGIN:")
     print(f"    URL: {full_auth_url}")
     
-    # Command Orca browser
-    cmd = ["orca", "goto", "--url", full_auth_url]
-    print(f"[*] Running command: {' '.join(cmd)}")
-    subp = subprocess.run(cmd, capture_output=True, text=True)
-    print(f"[*] Orca output: {subp.stdout.strip()}")
-    if subp.stderr:
-        print(f"[*] Orca stderr: {subp.stderr.strip()}")
-        
+    # Open the login URL in the Orca browser and approve the consent page there
+    orca_login_and_approve(full_auth_url, callback_event)
+
     print("[*] Waiting for browser to complete SSO login and callback...")
     if not callback_event.wait(timeout=10):
         print("[-] Timed out waiting for callback!")
         sys.exit(1)
         
-    print(f"[5] Callback received authorization code: {auth_code_received}")
+    print(f"[5] Callback received authorization code (len={len(auth_code_received)})")
     
     # Take Orca snapshot to verify browser page
     time.sleep(0.5)
     snap = subprocess.run(["orca", "snapshot"], capture_output=True, text=True)
     print("\n--- Orca Browser Snapshot ---")
-    print(snap.stdout)
+    # The callback page URL carries the authorization code, so only report that it loaded
+    print("Login Successful" if "Login Successful" in snap.stdout else "callback page not shown")
     print("-----------------------------\n")
     
     # Step 5: Exchange code for MCP Access Token
@@ -144,7 +145,7 @@ def main():
     })
     print(f"[*] Token Response Status: {token_resp.status_code}")
     token_data = token_resp.json()
-    print(f"[*] Token Data: {json.dumps(token_data, indent=2)}")
+    print(f"[*] Token response fields: {sorted(token_data)}")
     
     access_token = token_data.get("access_token")
     if not access_token:
@@ -179,7 +180,7 @@ def main():
                     endpoint_path += f"?{parsed.query}"
             else:
                 endpoint_path = raw_path
-            print(f"[*] Discovered SSE Message Endpoint: {endpoint_path}", flush=True)
+            print(f"[*] Discovered SSE message endpoint: {endpoint_path.split('?')[0]}", flush=True)
             break
             
     if not endpoint_path:

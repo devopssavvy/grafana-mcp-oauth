@@ -14,6 +14,9 @@ Tests:
    the non-owner replica resolves the session owner from Redis and peer-forwards the request,
    so no request fails with HTTP 404 "session not found".
 6. Each replica's `docker logs` proves it served authenticated POST /mcp requests of the session.
+
+Requires the active Orca browser tab to be logged into Grafana at http://localhost:8080 (the consent
+page is approved there).
 """
 
 import sys
@@ -27,6 +30,8 @@ import threading
 import urllib.parse
 import requests
 from datetime import datetime, timezone
+
+from e2e_common import orca_login_and_approve, session_ref
 
 ENVOY_BASE_URL = "http://127.0.0.1:8080"
 MCP_BASE_URL = f"{ENVOY_BASE_URL}/mcp"
@@ -138,9 +143,9 @@ def find_session_owner(session_id, since):
     """Returns the proxy replica that registered the MCP session in Redis, exiting if none did."""
     for container in PROXY_CONTAINERS:
         for line in read_container_logs(container, since).splitlines():
-            if MCP_SESSION_REGISTERED_LOG_MESSAGE in line and f"session_id={session_id}" in line:
+            if MCP_SESSION_REGISTERED_LOG_MESSAGE in line and f"session_ref={session_ref(session_id)}" in line:
                 return container
-    print(f"[-] No replica logged '{MCP_SESSION_REGISTERED_LOG_MESSAGE}' for session {session_id[:8]}...")
+    print(f"[-] No replica logged '{MCP_SESSION_REGISTERED_LOG_MESSAGE}' for session_ref={session_ref(session_id)}")
     sys.exit(1)
 
 
@@ -243,17 +248,13 @@ def main():
     print(f"[*] Navigating browser to Grafana SSO login: {full_auth_url}")
 
     # Use Orca browser directly (which has the logged-in Grafana session)
-    cmd = ["orca", "goto", "--url", full_auth_url]
-    print(f"[*] Navigating Orca browser: {' '.join(cmd)}")
-    subp = subprocess.run(cmd, capture_output=True, text=True)
-    if subp.stderr:
-        print(f"[*] Orca stderr: {subp.stderr.strip()}")
+    orca_login_and_approve(full_auth_url, callback_event)
 
     if not callback_event.wait(timeout=15):
         print("[-] Timed out waiting for OAuth callback!")
         sys.exit(1)
 
-    print(f"[+] Successfully received OAuth authorization code: {auth_code_received[:12]}... (len={len(auth_code_received)})")
+    print(f"[+] Successfully received OAuth authorization code (len={len(auth_code_received)})")
 
     # 5. Token Exchange
     print(f"[*] Exchanging authorization code for MCP Bearer Token at {token_endpoint}...")
@@ -270,7 +271,7 @@ def main():
 
     token_data = token_resp.json()
     access_token = token_data["access_token"]
-    print(f"[+] Acquired MCP Bearer Token: {access_token[:16]}... (len={len(access_token)})")
+    print(f"[+] Acquired MCP bearer token (len={len(access_token)})")
 
     # 6. MCP Streamable HTTP initialize via Envoy. A stateful upstream returns Mcp-Session-Id and the
     #    answering replica registers itself in Redis as the session owner; a stateless upstream
@@ -301,7 +302,7 @@ def main():
     owner = None
     if mcp_session_id:
         owner = find_session_owner(mcp_session_id, session_since)
-        print(f"[+] Mcp-Session-Id={mcp_session_id[:8]}... registered in Redis by owner replica: {owner}")
+        print(f"[+] session_ref={session_ref(mcp_session_id)} registered in Redis by owner replica: {owner}")
         mcp_headers["Mcp-Session-Id"] = mcp_session_id
     else:
         print("[*] Upstream MCP server is stateless (no Mcp-Session-Id); cross-replica continuity relies on "
@@ -348,7 +349,8 @@ def main():
         )
         forwarded = sum(
             1 for line in logs.splitlines()
-            if mcp_session_id and MCP_PEER_FORWARD_LOG_MESSAGE in line and f"session_id={mcp_session_id}" in line
+            if mcp_session_id and MCP_PEER_FORWARD_LOG_MESSAGE in line
+            and f"session_ref={session_ref(mcp_session_id)}" in line
         )
         peer_forwards += forwarded
         role = "any" if owner is None else ("owner" if container == owner else "peer")

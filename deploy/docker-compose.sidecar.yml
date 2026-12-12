@@ -1,5 +1,10 @@
 version: '3.8'
 
+# LOCAL DEMONSTRATION ONLY: plain HTTP, published on the loopback interface. Do not use it as a
+# production deployment.
+# Requires REDIS_PASSWORD in the environment. Grafana is not part of this file: provide a service
+# reachable as "grafana:3000" on this project's network, for example with an override file.
+
 services:
   # 1. Direct Go OAuth Proxy (Front-door for agents)
   mcp-proxy:
@@ -9,7 +14,7 @@ services:
       dockerfile: Dockerfile
     container_name: mcp-proxy
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     environment:
       - MODE=proxy
       - PORT=8080
@@ -18,16 +23,22 @@ services:
       - GRAFANA_PUBLIC_URL=http://localhost:3000
       - TARGET_MCP_URL=http://mcp-grafana:8000
       - REDIS_ADDR=redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD to a password of your choice}
       - MCP_MASTER_SECRET=${MCP_MASTER_SECRET:-}
+      - FORCE_DEDICATED_SESSION=${FORCE_DEDICATED_SESSION:-true}
+      - MAX_ACCESS_TOKEN_LIFETIME=${MAX_ACCESS_TOKEN_LIFETIME:-24h}
+      - MAX_REFRESH_TOKEN_LIFETIME=${MAX_REFRESH_TOKEN_LIFETIME:-720h}
+      - OAUTH_CONSENT_ENABLED=${OAUTH_CONSENT_ENABLED:-true}
     depends_on:
       - redis
       - mcp-grafana
 
   # 2. Stock Upstream mcp-grafana (100% Zero-Fork)
   mcp-grafana:
-    image: grafana/mcp-grafana:latest
+    image: grafana/mcp-grafana:2.3.0@sha256:c27248b5919d09d64ea273ca1b128b32902c6796f6e2dfcd11849d4f1363f9ed
     container_name: upstream-mcp-grafana
-    command: ["--base-path", "/mcp", "--sse-keepalive", "15s", "--allowed-hosts", "*"]
+    # Streamable HTTP: the SSE transport does not forward the injected Cookie header to Grafana
+    command: ["--transport", "streamable-http", "--address", "0.0.0.0:8000", "--endpoint-path", "/mcp", "--allowed-hosts", "*"]
     environment:
       - GRAFANA_URL=http://grafana:3000
       - GRAFANA_FORWARD_HEADERS=Cookie
@@ -36,8 +47,10 @@ services:
 
   # 3. Redis for Zero-Knowledge encrypted session mapping
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: mcp-redis-store
-    command: redis-server --appendonly yes
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?set REDIS_PASSWORD to a password of your choice}
     expose:
       - "6379"

@@ -46,6 +46,9 @@ jobs:
 
       - name: Inspect Chart Version & Check Registry
         id: check
+        env:
+          # Passed through the environment so it is data to the shell, never script text
+          INPUT_VERSION: ${{ github.event.inputs.version }}
         run: |
           OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
           CHART_NAME="grafana-mcp"
@@ -55,10 +58,11 @@ jobs:
           YAML_VERSION=$(grep '^version:' "${CHART_DIR}/Chart.yaml" | awk '{print $2}' | tr -d '"'\''')
           YAML_APP_VERSION=$(grep '^appVersion:' "${CHART_DIR}/Chart.yaml" | awk '{print $2}' | tr -d '"'\''')
           
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            CHART_VERSION="${{ github.event.inputs.version }}"
-          else
-            CHART_VERSION="${YAML_VERSION}"
+          CHART_VERSION="${INPUT_VERSION:-${YAML_VERSION}}"
+          SEMVER='^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'
+          if [[ ! "${CHART_VERSION}" =~ ${SEMVER} ]]; then
+            echo "ERROR: chart version is not a semantic version" >&2
+            exit 1
           fi
           
           echo "chart_version=${CHART_VERSION}" >> $GITHUB_OUTPUT
@@ -94,28 +98,36 @@ jobs:
 
       - name: Package Helm Chart
         if: steps.check.outputs.published == 'false'
+        env:
+          CHART_VERSION: ${{ steps.check.outputs.chart_version }}
         run: |
           mkdir -p .cr-release-packages
           # Package preserving Chart.yaml appVersion (or override version if specified in inputs)
           helm package charts/grafana-mcp \
-            --version "${{ steps.check.outputs.chart_version }}" \
+            --version "${CHART_VERSION}" \
             --destination .cr-release-packages
 
       - name: Publish Chart to OCI Registry
         if: steps.check.outputs.published == 'false'
+        env:
+          CHART_VERSION: ${{ steps.check.outputs.chart_version }}
+          OWNER_LOWER: ${{ steps.check.outputs.owner_lower }}
         run: |
-          helm push ".cr-release-packages/grafana-mcp-${{ steps.check.outputs.chart_version }}.tgz" "oci://${{ env.REGISTRY }}/${{ steps.check.outputs.owner_lower }}/charts"
+          helm push ".cr-release-packages/grafana-mcp-${CHART_VERSION}.tgz" "oci://${REGISTRY}/${OWNER_LOWER}/charts"
 
       - name: Create and Push Git Tag
         if: steps.check.outputs.published == 'false' && github.event_name == 'push'
+        env:
+          CHART_VERSION: ${{ steps.check.outputs.chart_version }}
+          APP_VERSION: ${{ steps.check.outputs.app_version }}
         run: |
-          TAG_NAME="chart-v${{ steps.check.outputs.chart_version }}"
+          TAG_NAME="chart-v${CHART_VERSION}"
           if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
             echo "Git tag ${TAG_NAME} already exists."
           else
             git config user.name "github-actions[bot]"
             git config user.email "github-actions[bot]@users.noreply.github.com"
-            git tag -a "$TAG_NAME" -m "Release Helm chart ${{ steps.check.outputs.chart_version }} (appVersion ${{ steps.check.outputs.app_version }})"
+            git tag -a "$TAG_NAME" -m "Release Helm chart ${CHART_VERSION} (appVersion ${APP_VERSION})"
             git push origin "$TAG_NAME"
             echo "Successfully tagged and pushed ${TAG_NAME}"
           fi

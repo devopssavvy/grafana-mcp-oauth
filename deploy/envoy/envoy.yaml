@@ -18,6 +18,8 @@ static_resources:
           "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
           stat_prefix: ingress_http
           codec_type: AUTO
+          # Append the real peer to X-Forwarded-For instead of passing a client-supplied value through
+          use_remote_address: true
           normalize_path: true
           merge_slashes: true
           route_config:
@@ -64,6 +66,17 @@ static_resources:
                   cluster: mcp_grafana
                   timeout: 0s # Disabled timeout for long-lived SSE/Streaming connections
                   idle_timeout: 300s
+                  # ext_authz runs only when a stream opens: bound how long it can outlive its token
+                  max_stream_duration:
+                    max_stream_duration: 3600s
+                # Clients must not choose the Grafana instance or credential. ext_authz also removes any other
+                # X-Grafana-* header except X-Grafana-Org-Id.
+                request_headers_to_remove:
+                - x-grafana-url
+                - x-grafana-api-key
+                - x-grafana-service-account-token
+                - x-grafana-id
+                - x-access-token
                 # ext_authz is enabled by default from the HTTP filter list
               - match:
                   prefix: "/mcp/"
@@ -71,6 +84,17 @@ static_resources:
                   cluster: mcp_grafana
                   timeout: 0s # Disabled timeout for long-lived SSE/Streaming connections
                   idle_timeout: 300s
+                  # ext_authz runs only when a stream opens: bound how long it can outlive its token
+                  max_stream_duration:
+                    max_stream_duration: 3600s
+                # Clients must not choose the Grafana instance or credential. ext_authz also removes any other
+                # X-Grafana-* header except X-Grafana-Org-Id.
+                request_headers_to_remove:
+                - x-grafana-url
+                - x-grafana-api-key
+                - x-grafana-service-account-token
+                - x-grafana-id
+                - x-access-token
                 # ext_authz is enabled by default from the HTTP filter list
 
               # 4. Regular Grafana Web User Traffic (Transparent pass-through, NO ext_authz)

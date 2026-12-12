@@ -58,6 +58,20 @@ spec:
     - path:
         type: PathPrefix
         value: /mcp/
+    filters:
+    # Clients must not choose the Grafana instance or credential. ext_authz also removes any other
+    # X-Grafana-* header except X-Grafana-Org-Id.
+    - type: RequestHeaderModifier
+      requestHeaderModifier:
+        remove:
+        - x-grafana-url
+        - x-grafana-api-key
+        - x-grafana-service-account-token
+        - x-grafana-id
+        - x-access-token
+    # ext_authz runs only when a stream opens: bound how long it can outlive its token
+    timeouts:
+      request: 1h
     backendRefs:
     - name: mcp-grafana
       port: 8000

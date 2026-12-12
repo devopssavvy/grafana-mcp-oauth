@@ -23,7 +23,7 @@ flowchart TD
 
         subgraph Pod["Pod: grafana-mcp-* (Architecture B: Sidecar Proxy)"]
             Proxy["Container 1: mcp-oauth-proxy (:8080)<br/>- Front Gateway & Authenticated Reverse Proxy<br/>- RFC 9728 & RFC 8414 Discovery & PKCE Login<br/>- Zero-Knowledge RFC 5869 Key Derivation<br/>- Resolves Bearer Token to grafana_session"]
-            StockMCP["Container 2: stock-mcp-grafana (:8000)<br/>- args: --base-path /mcp<br/>- GRAFANA_FORWARD_HEADERS=Cookie"]
+            StockMCP["Container 2: stock-mcp-grafana (:8000)<br/>- args: --transport streamable-http --endpoint-path /mcp<br/>- GRAFANA_FORWARD_HEADERS=Cookie"]
         end
 
         subgraph Storage["Session Store Tier (Zero Bitnami)"]
@@ -85,6 +85,33 @@ helm install grafana-mcp oci://ghcr.io/devopssavvy/charts/grafana-mcp \
   --set oauthProxy.baseUrl="https://mcp.company.com" \
   --set grafana.url="http://grafana.monitoring.svc:3000"
 ```
+
+### Public URL
+
+With `ingress.enabled` or `httpRoute.enabled`, `oauthProxy.baseUrl` is required and must start with `https://`: it is advertised to clients and decides whether the gateway's cookies are `Secure`. To serve plain HTTP anyway (testing only), set `COOKIE_SECURE` in `oauthProxy.extraEnv`.
+
+### Upgrade notes
+
+- Users see a consent page and click **Approve** before a client is authorized (`oauthProxy.consentEnabled`).
+- Access tokens last at most `oauthProxy.maxAccessTokenLifetime` (24 hours); clients then use their refresh token.
+- A release published through Ingress or HTTPRoute without an `https://` `oauthProxy.baseUrl` now fails to render.
+- A login that keeps refreshing now ends after `oauthProxy.maxRefreshTokenLifetime` (30 days) from the login; the client then starts a new authorization. Raise the value to keep logins longer. Logins that exist at the upgrade start their 30 days at their first refresh. A rollback, or a rolling upgrade in which an old replica refreshes a token, starts that login's 30 days again, because the old release does not keep the start time. The value is a Go duration from `1s` to `87600h`; the chart rejects zero and values above that.
+- The NetworkPolicy no longer allows all egress from the gateway pods. It allows DNS, Valkey, the other replicas (only with `oauthProxy.peerForwarding.enabled`) and the TCP ports in `networkPolicy.egress.ports`, plus the ports of `grafana.url` and of an external `redis.addr`. If Grafana's pods listen on a port other than its Service port, add that port. Use `networkPolicy.egress.extraRules` for anything else.
+- The DNS rule allows the ports in `networkPolicy.egress.dnsPorts` (default `[53]`, UDP and TCP, any destination). NetworkPolicy matches the port the DNS pods listen on, so a cluster that uses another port lists it too. OpenShift's `dns-default` pods listen on 5353:
+
+  ```yaml
+  networkPolicy:
+    egress:
+      dnsPorts: [53, 5353]
+  ```
+
+  Anything else uncommon in your cluster (an extra namespace, a proxy, another service) goes into `networkPolicy.egress.extraRules`, which takes ordinary `NetworkPolicyEgressRule` objects. The chart has no per-distribution presets.
+- In proxy mode `GET /mcp` is forwarded to the upstream's `/mcp` unchanged. An SSE-only upstream (`mcpGrafana.transport: sse`) answers `404` and the gateway then retries on `/mcp/sse`, so that upstream sees one extra request per `GET /mcp`.
+- Set `oauthProxy.trustedProxies` to the addresses of your ingress, otherwise all users share one rate limit.
+- Peer forwarding between replicas is off (`oauthProxy.peerForwarding.enabled`). Enable it, or use sticky routing on the MCP session ID, if you run several replicas with `mcpGrafana.transport: sse`; stock Streamable HTTP needs neither. The bearer token of a forwarded request travels over the scheme of `oauthProxy.instanceUrl`, plain HTTP by default.
+- With `FORCE_DEDICATED_SESSION` (the default), a login in a browser without a restorable Grafana session leaves that browser signed out of Grafana. See [Grafana Session Modes](../../README.md#27-grafana-session-modes).
+
+The gateway's behavior and its other environment variables are described in the [project README](../../README.md#25-security-behavior-and-settings). Running several `replicas` is covered in [Multi-replica Operation and Peer Forwarding](../../README.md#26-multi-replica-operation-and-peer-forwarding).
 
 ---
 
@@ -194,13 +221,19 @@ annotation rolls the pods whenever the registry changes, and the gateway refuses
 | `image.repository` | Image repository for `mcp-oauth-proxy` | `ghcr.io/devopssavvy/grafana-mcp-oauth` |
 | `image.tag` | Image tag for `mcp-oauth-proxy` (defaults to `.Chart.AppVersion`) | `""` |
 | `image.pullPolicy` | Image pull policy | `IfNotPresent` |
-| `oauthProxy.baseUrl` | Public MCP endpoint URL for OAuth discovery | `""` |
+| `oauthProxy.baseUrl` | Public MCP endpoint URL for OAuth discovery. Required, with `https://`, when `ingress.enabled` or `httpRoute.enabled` is true | `""` |
+| `oauthProxy.maxAccessTokenLifetime` | Longest lifetime of an access token (Go duration), rendered as `MAX_ACCESS_TOKEN_LIFETIME` | `"24h"` |
+| `oauthProxy.maxRefreshTokenLifetime` | Longest a login can keep refreshing, counted from the login (Go duration), rendered as `MAX_REFRESH_TOKEN_LIFETIME` | `"720h"` |
+| `oauthProxy.consentEnabled` | Show the consent page before a client is authorized (`OAUTH_CONSENT_ENABLED`) | `true` |
+| `oauthProxy.peerForwarding.enabled` | Let replicas replay a request to the replica that owns its MCP session (`PEER_FORWARDING_ENABLED`) | `false` |
+| `oauthProxy.trustedProxies` | Addresses or CIDRs of the proxies in front of the gateway (`TRUSTED_PROXIES`) | `[]` |
 | `oauthProxy.grafanaPublicUrl` | Public browser login URL for Grafana | `""` |
 | `oauthProxy.masterSecret` | Optional static encryption secret (minimum 16 bytes). Omit for zero-knowledge mode | `""` |
 | `oauthProxy.clientProtocols` | Accepted client protocols (`cimd`, `dcr`, `unverified`), rendered as `OAUTH_CLIENT_PROTOCOLS`. `[]` omits the variable, and so does an `extraEnv` entry named `OAUTH_CLIENT_PROTOCOLS` or `CIMD_ENFORCEMENT` | `["cimd", "dcr"]` |
 | `oauthProxy.oauthClients` | Static DCR client registry (`client_id`, optional `client_name`, `redirect_uris`), mounted as `OAUTH_CLIENTS_FILE`. `grafana-mcp-cli` is implicit | `[]` |
 | `mcpGrafana.image.repository` | Image repository for stock `mcp-grafana` | `grafana/mcp-grafana` |
-| `mcpGrafana.image.tag` | Image tag for stock `mcp-grafana` | `"2.3.0"` |
+| `mcpGrafana.image.tag` | Image tag for stock `mcp-grafana`, optionally with a digest | `"2.3.0@sha256:c27248b5..."` |
+| `mcpGrafana.transport` | `streamable-http`, or `sse`, which does not forward the session cookie of message requests | `"streamable-http"` |
 | `mcpGrafana.listenAddress` | Internal listen address strictly bound to loopback | `"127.0.0.1:8000"` |
 | `mcpGrafana.disableWrite` | Disable write operations to Grafana | `false` |
 | `mcpGrafana.disabledCategories` | Categories to disable (e.g. `[oncall, incident]`) | `[]` |
@@ -210,7 +243,10 @@ annotation rolls the pods whenever the registry changes, and the gateway refuses
 | `valkey.auth.enabled` | Enable Valkey password authentication | `true` |
 | `valkey.tls.enabled` | Enable in-transit TLS / mTLS encryption for Valkey | `true` |
 | `redis.tls.existingSecret` | Secret with mTLS certs (`ca.crt`, `client.crt`, `client.key`). Auto-generated if omitted | `""` |
-| `networkPolicy.enabled` | Restrict Valkey ingress strictly to proxy pods | `true` |
+| `networkPolicy.enabled` | Restrict Valkey ingress to the proxy pods, and the proxy pods' egress | `true` |
+| `networkPolicy.egress.ports` | TCP ports the proxy pods may reach (link-local addresses are always excluded) | `[80, 443, 3000, 8443]` |
+| `networkPolicy.egress.dnsPorts` | Ports DNS is allowed on, over UDP and TCP, to any destination | `[53]` |
+| `networkPolicy.egress.extraRules` | Additional egress rules (`NetworkPolicyEgressRule` objects) | `[]` |
 | `service.type` | Kubernetes Service type | `ClusterIP` |
 | `service.port` | External service port mapping to proxy `:8080` | `80` |
 | `ingress.enabled` | Enable Kubernetes Ingress resource | `false` |

@@ -9,6 +9,11 @@ Tests:
    b) Header (Mcp-Session-Id: ...)
 4. Simulates client SSE disconnect (e.g. during token refresh or stream restart)
    and verifies subsequent POST requests still resolve and succeed across replicas without 404!
+
+Requires the multi-replica stack with both mcp-grafana services running the legacy SSE transport
+(override their command with --transport sse --base-path /mcp) and with PEER_FORWARDING_ENABLED=true, which
+the compose file sets by default, because the cross-replica requests are served by peer forwarding. The
+active Orca browser tab must be logged into Grafana at http://localhost:8080.
 """
 
 import sys
@@ -17,11 +22,12 @@ import json
 import base64
 import hashlib
 import secrets
-import subprocess
 import threading
 import urllib.parse
 import queue
 import requests
+
+from e2e_common import orca_login_and_approve
 
 ENVOY_BASE_URL = "http://localhost:8080"
 MCP_DIRECT_URL = f"{ENVOY_BASE_URL}/mcp"
@@ -99,7 +105,7 @@ def main():
         "state": state,
     })
     auth_url = f"{ENVOY_BASE_URL}/mcp/auth/login?{auth_query}"
-    subprocess.run(["orca", "goto", "--url", auth_url], capture_output=True)
+    orca_login_and_approve(auth_url, callback_event)
 
     if not callback_event.wait(timeout=15):
         print("[-] Timed out waiting for OAuth callback!")
@@ -117,7 +123,7 @@ def main():
         sys.exit(1)
 
     access_token = tok_resp.json()["access_token"]
-    print(f"[+] Got new credentials: {access_token[:16]}... (len={len(access_token)})")
+    print(f"[+] Got new credentials (len={len(access_token)})")
 
     # 3. Connect to DIRECT /mcp (not /mcp/sse) as SSE client
     print(f"\n[3] Reconnecting to {MCP_DIRECT_URL} directly (automatic /mcp -> /mcp/sse rewrite)...")
@@ -160,7 +166,7 @@ def main():
 
     raw_ep = endpoint_holder[0]
     session_id = session_id_holder[0]
-    print(f"[+] Server returned endpoint: {raw_ep} (Session ID: {session_id})")
+    print(f"[+] Server returned endpoint {raw_ep.split('?')[0]} (session ID length {len(session_id)})")
 
     # 4. Dispatch JSON-RPC requests using BOTH query param AND Mcp-Session-Id header
     post_headers = {

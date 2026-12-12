@@ -21,6 +21,7 @@ spec:
       containers:
         # Container 1: Lightweight Go OAuth Proxy (Sidecar / Front Gateway)
         - name: mcp-oauth-proxy
+          # Pin the release you deploy (tag and digest)
           image: ghcr.io/devopssavvy/grafana-mcp-oauth:latest
           imagePullPolicy: IfNotPresent
           securityContext:
@@ -61,7 +62,7 @@ spec:
 
         # Container 2: Stock Upstream mcp-grafana (100% Zero-Fork)
         - name: stock-mcp-grafana
-          image: grafana/mcp-grafana:latest
+          image: grafana/mcp-grafana:2.3.0@sha256:c27248b5919d09d64ea273ca1b128b32902c6796f6e2dfcd11849d4f1363f9ed
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -70,10 +71,14 @@ spec:
               drop:
                 - ALL
           args:
-            - "--base-path"
+            # Loopback only: the OAuth proxy in this pod is the sole way in
+            - "--address"
+            - "127.0.0.1:8000"
+            # Streamable HTTP: the SSE transport does not forward the injected Cookie header to Grafana
+            - "--transport"
+            - "streamable-http"
+            - "--endpoint-path"
             - "/mcp"
-            - "--sse-keepalive"
-            - "15s"
             - "--allowed-hosts"
             - "*"
           env:
@@ -81,9 +86,6 @@ spec:
               value: "http://grafana.monitoring.svc:3000"
             - name: GRAFANA_FORWARD_HEADERS
               value: "Cookie"
-          ports:
-            - name: mcp-internal
-              containerPort: 8000
 ---
 apiVersion: v1
 kind: Service

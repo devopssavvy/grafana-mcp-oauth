@@ -21,6 +21,8 @@ Verifies:
 7. e2e-web-app https flow: login accepted, callback Location targets the registered https URI
    with code and state (never followed; the host is fake), token exchange succeeds.
 8. Per-client redirect enforcement at login (400) with a positive control for e2e-named-cli.
+The consent page names the client and redirect URI; submissions without its cookie or from
+another origin are rejected.
 9. e2e-named-cli manual login with a loopback redirect completes the token exchange.
 10. Token exchange of a registry client's code with a mismatched client_id returns 400 invalid_grant.
 """
@@ -32,6 +34,8 @@ import hashlib
 import secrets
 import urllib.parse
 import requests
+
+from e2e_common import CONSENT_TOKEN, approve_consent, grafana_admin_password
 
 # Cookies are bound to localhost because GRAFANA_PUBLIC_URL=http://localhost:8080.
 BASE = "http://localhost:8080"
@@ -100,8 +104,9 @@ def new_pkce():
     return code_verifier, code_challenge
 
 
-def login_grafana(username="admin", password="admin"):
+def login_grafana(username="admin", password=None):
     """Logs into Grafana via Envoy and returns a requests.Session holding grafana_session."""
+    password = password or grafana_admin_password()
     s = requests.Session()
     resp = s.post(
         f"{BASE}/login",
@@ -143,12 +148,12 @@ def follow_login(session, url, redirect_uri):
         resp = session.get(current, allow_redirects=False, timeout=TIMEOUT)
         if first_status is None:
             first_status = resp.status_code
-        if resp.status_code not in (301, 302, 303, 307, 308):
+        if hop == 0:
+            nxt = approve_consent(session, resp, TIMEOUT)
+        elif resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+            nxt = urllib.parse.urljoin(current, resp.headers["Location"])
+        else:
             fail(f"Login chain stopped at hop {hop} ({current.split('?')[0]}): {describe(resp)}")
-        location = resp.headers.get("Location")
-        if not location:
-            fail(f"Redirect at hop {hop} ({current.split('?')[0]}) has no Location header")
-        nxt = urllib.parse.urljoin(current, location)
         if nxt.startswith(redirect_uri):
             params = urllib.parse.parse_qs(urllib.parse.urlparse(nxt).query)
             code = params.get("code", [None])[0]
@@ -395,9 +400,9 @@ def step_https_registry_flow():
     banner("Step 7: e2e-web-app login with its registered https redirect URI")
     session = login_grafana()
     code, verifier, first_status = authorize(session, WEB_CLIENT_ID, WEB_REDIRECT_URI)
-    if first_status != 302:
-        fail(f"Login for {WEB_CLIENT_ID} expected HTTP 302, got {first_status}")
-    passed(f"Login accepted (HTTP 302); callback Location targets {WEB_REDIRECT_URI} with code and state")
+    if first_status != 200:
+        fail(f"Login for {WEB_CLIENT_ID} expected the consent page (HTTP 200), got {first_status}")
+    passed(f"Consent approved; the redirect points at {WEB_REDIRECT_URI} with code and state")
     require_tokens(exchange_code(WEB_CLIENT_ID, code, WEB_REDIRECT_URI, verifier), "Token exchange (https client)")
     passed("Authorization code for e2e-web-app exchanged")
 
@@ -422,12 +427,38 @@ def step_redirect_rejections():
 
     # Positive control without a Grafana session: the login must be accepted and sent to Grafana SSO.
     url = build_login_url(NAMED_CLI_CLIENT_ID, loopback, challenge, secrets.token_urlsafe(16))
-    resp = requests.get(url, allow_redirects=False, timeout=TIMEOUT)
-    location = resp.headers.get("Location", "")
-    if resp.status_code != 302 or not location.startswith(GRAFANA_LOGIN_PREFIX):
-        fail(f"e2e-named-cli loopback control: expected 302 to {GRAFANA_LOGIN_PREFIX}, got "
-             f"HTTP {resp.status_code} Location={location.split('?')[0]!r}")
-    passed("e2e-named-cli with a loopback URI: HTTP 302 to Grafana SSO")
+    anonymous = requests.Session()
+    location = approve_consent(anonymous, anonymous.get(url, allow_redirects=False, timeout=TIMEOUT), TIMEOUT)
+    if not location.startswith(GRAFANA_LOGIN_PREFIX):
+        fail(f"e2e-named-cli loopback control: expected {GRAFANA_LOGIN_PREFIX}, got {location.split('?')[0]!r}")
+    passed("e2e-named-cli with a loopback URI: consent approved, then Grafana SSO")
+
+
+def step_consent_protection():
+    banner("Step 8b: the consent page names the client and cannot be submitted from elsewhere")
+    session = login_grafana()
+    _, challenge = new_pkce()
+    redirect_uri = "http://127.0.0.1:41237/callback"
+    url = build_login_url(NAMED_CLI_CLIENT_ID, redirect_uri, challenge, secrets.token_urlsafe(16))
+    page = session.get(url, allow_redirects=False, timeout=TIMEOUT)
+    if page.status_code != 200 or NAMED_CLI_CLIENT_ID not in page.text or redirect_uri not in page.text:
+        fail(f"Consent page must name the client and redirect URI, got HTTP {page.status_code}")
+    policy = page.headers.get("Content-Security-Policy", "")
+    if "form-action 'self'" not in policy or "frame-ancestors 'none'" not in policy:
+        fail(f"Consent page Content-Security-Policy is missing protections: {policy!r}")
+    passed("Consent page names the client and redirect URI and sets a restrictive policy")
+
+    form = {"consent_token": CONSENT_TOKEN.search(page.text).group(1), "decision": "approve"}
+    consent_url = f"{BASE}/mcp/auth/consent"
+    resp = requests.post(consent_url, data=form, allow_redirects=False, timeout=TIMEOUT)
+    if resp.status_code != 403:
+        fail(f"Submission without the consent cookie expected HTTP 403, got HTTP {resp.status_code}")
+    passed("Submission without the consent cookie: HTTP 403")
+    resp = session.post(consent_url, data=form, headers={"Origin": "https://other.e2e.example"},
+                        allow_redirects=False, timeout=TIMEOUT)
+    if resp.status_code != 403:
+        fail(f"Cross-origin submission expected HTTP 403, got HTTP {resp.status_code}")
+    passed("Cross-origin submission: HTTP 403")
 
 
 def step_named_cli_flow():
@@ -464,6 +495,7 @@ def main():
         step_full_dcr_flow(dcr_client_id)
         step_https_registry_flow()
         step_redirect_rejections()
+        step_consent_protection()
         step_named_cli_flow()
         step_mismatched_client_id()
     except requests.RequestException as exc:

@@ -26,12 +26,14 @@ helm template test-ext "${CHART_DIR}" \
 
 echo "  [3c] Scenario C: Ingress and HPA Enabled"
 helm template test-ingress "${CHART_DIR}" \
+  --set oauthProxy.baseUrl="https://mcp.company.com" \
   --set ingress.enabled=true \
   --set ingress.hosts[0].host="mcp.company.com" \
   --set hpa.enabled=true > /dev/null
 
 echo "  [3d] Scenario D: Gateway API HTTPRoute Enabled & Loopback Isolation"
 RENDERED_GW=$(helm template test-gateway "${CHART_DIR}" \
+  --set oauthProxy.baseUrl="https://mcp.company.com" \
   --set httpRoute.enabled=true \
   --set httpRoute.parentRefs[0].name="eg" \
   --set httpRoute.hostnames[0]="mcp.company.com")
@@ -108,6 +110,67 @@ if helm template test-bad-protocol "${CHART_DIR}" --set 'oauthProxy.clientProtoc
 fi
 if helm template test-bad-client "${CHART_DIR}" --set 'oauthProxy.oauthClients[0].client_name=no-id' > /dev/null 2>&1; then
   echo "Schema violation: oauthClients entry without client_id was accepted"; exit 1;
+fi
+
+echo "  [3f] Scenario F: Security Defaults"
+for pattern in "name: MAX_ACCESS_TOKEN_LIFETIME" 'value: "24h"' "name: MAX_REFRESH_TOKEN_LIFETIME" 'value: "720h"' "name: OAUTH_CONSENT_ENABLED" "169.254.0.0/16"; do
+  grep -qF -- "${pattern}" <<< "${RENDERED_DEFAULT}" || { echo "Security default '${pattern}' not found in rendered manifest"; exit 1; }
+done
+if grep -qE "^\s*- \{\}\s*$" <<< "${RENDERED_DEFAULT}"; then
+  echo "Security violation: NetworkPolicy contains an allow-all rule"; exit 1;
+fi
+if grep -qF "name: TRUSTED_PROXIES" <<< "${RENDERED_DEFAULT}"; then
+  echo "TRUSTED_PROXIES must not be rendered by default"; exit 1;
+fi
+for flag in ingress.enabled=true httpRoute.enabled=true; do
+  if helm template test-no-url "${CHART_DIR}" --set "${flag}" > /dev/null 2>&1; then
+    echo "${flag} without oauthProxy.baseUrl must be rejected"; exit 1;
+  fi
+  if helm template test-http-url "${CHART_DIR}" --set "${flag}" --set oauthProxy.baseUrl=http://mcp.company.com > /dev/null 2>&1; then
+    echo "${flag} with a plain http oauthProxy.baseUrl must be rejected"; exit 1;
+  fi
+done
+RENDERED_TUNED=$(helm template test-tuned "${CHART_DIR}" \
+  --set oauthProxy.maxAccessTokenLifetime=30m \
+  --set oauthProxy.consentEnabled=false \
+  --set 'oauthProxy.trustedProxies={10.0.0.0/8,192.0.2.1}' \
+  --set grafana.url=http://grafana.monitoring:8123)
+for pattern in 'value: "30m"' 'value: "false"' 'value: "10.0.0.0/8,192.0.2.1"' "port: 8123"; do
+  grep -qF -- "${pattern}" <<< "${RENDERED_TUNED}" || { echo "Configured value '${pattern}' not found in rendered manifest"; exit 1; }
+done
+RENDERED_DNS=$(helm template test-dns "${CHART_DIR}" \
+  --set oauthProxy.maxRefreshTokenLifetime=2160h \
+  --set 'networkPolicy.egress.dnsPorts={53,5353}')
+for pattern in 'value: "2160h"' "port: 5353"; do
+  grep -qF -- "${pattern}" <<< "${RENDERED_DNS}" || { echo "Configured value '${pattern}' not found in rendered manifest"; exit 1; }
+done
+[ "$(grep -c 'port: 5353' <<< "${RENDERED_DNS}")" = 2 ] || { echo "DNS port 5353 must be allowed over UDP and TCP"; exit 1; }
+[ "$(grep -c 'port: 53$' <<< "${RENDERED_DNS}")" = 2 ] || { echo "DNS port 53 must stay allowed over UDP and TCP"; exit 1; }
+[ "$(grep -c 'port: 53$' <<< "${RENDERED_DEFAULT}")" = 2 ] || { echo "The default DNS rule must be port 53 over UDP and TCP"; exit 1; }
+if grep -qF "port: 5353" <<< "${RENDERED_DEFAULT}"; then
+  echo "The default NetworkPolicy must not allow port 5353"; exit 1;
+fi
+if helm template test-bad-dns "${CHART_DIR}" --set 'networkPolicy.egress.dnsPorts={0}' > /dev/null 2>&1; then
+  echo "Schema violation: DNS port 0 was accepted"; exit 1;
+fi
+if helm template test-bad-refresh "${CHART_DIR}" --set oauthProxy.maxRefreshTokenLifetime=30d > /dev/null 2>&1; then
+  echo "Schema violation: maxRefreshTokenLifetime '30d' was accepted"; exit 1;
+fi
+for bad in 0s 0h0m 87601h 99999999h; do
+  if helm template test-bad-refresh-range "${CHART_DIR}" --set "oauthProxy.maxRefreshTokenLifetime=${bad}" > /dev/null 2>&1; then
+    echo "Schema violation: maxRefreshTokenLifetime '${bad}' was accepted"; exit 1;
+  fi
+done
+for bad in 0s 0h0m; do
+  if helm template test-bad-access-zero "${CHART_DIR}" --set "oauthProxy.maxAccessTokenLifetime=${bad}" > /dev/null 2>&1; then
+    echo "Schema violation: maxAccessTokenLifetime '${bad}' was accepted"; exit 1;
+  fi
+done
+for good in 1s 1h30m 87600h; do
+  helm template test-good-refresh "${CHART_DIR}" --set "oauthProxy.maxRefreshTokenLifetime=${good}" > /dev/null 2>&1 || { echo "maxRefreshTokenLifetime '${good}' was rejected"; exit 1; }
+done
+if helm template test-bad-lifetime "${CHART_DIR}" --set oauthProxy.maxAccessTokenLifetime=1d > /dev/null 2>&1; then
+  echo "Schema violation: maxAccessTokenLifetime '1d' was accepted"; exit 1;
 fi
 
 echo "=== 4. Ephemeral KinD Mock Cluster Deployment Test ==="

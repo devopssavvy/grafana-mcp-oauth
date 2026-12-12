@@ -2,7 +2,7 @@
 
 # Build stage: supports multi-arch cross-compilation via Docker Buildx
 # Pinned to immutable cryptographic digest for supply chain integrity
-FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:eb61c3873c97416fff0116553fff65d67a3549f72e11d9758849a689cdd8b523 AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine@sha256:116c17d8c68fa18fe4d06e6701246279c4640780f2b45d91282fa33b3bc8e3b1 AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
@@ -17,7 +17,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64} \
 
 # Production stage: minimal Distroless static runtime
 # Pinned to immutable cryptographic digest for zero-vulnerability static base
-FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
 
 LABEL org.opencontainers.image.title="grafana-mcp-oauth" \
       org.opencontainers.image.description="Zero-Fork OAuth 2.1 & RFC 9728 authentication layer for upstream Grafana MCP server" \
